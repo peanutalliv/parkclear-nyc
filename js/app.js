@@ -1,6 +1,8 @@
 /**
  * ParkClear NYC — Simple Color-Coded New York City Parking Map
  * Vector Map Engine: MapLibre GL JS + OpenFreeMap (Apple/Google Maps style, zero API key)
+ * Road Snapping: Official NYC Street Centerline (CSCL, inkn-q76z) so curbs hug real
+ *                curved streets corner-to-corner and recover ~37K NULL-coordinate DOT signs.
  * Data: Official NYC DOT Parking Regulation Locations and Signs (nfid-uabd)
  *       & Official 2026–2027 NYC DOT ASP Suspension Calendar.
  */
@@ -8,6 +10,7 @@
   'use strict';
 
   const API_URL = 'https://data.cityofnewyork.us/resource/nfid-uabd.json';
+  const CSCL_URL = 'https://data.cityofnewyork.us/resource/inkn-q76z.json';
   const GEOSEARCH_URL = 'https://geosearch.planninglabs.nyc/v2/autocomplete';
   const STYLE_URLS = {
     bright: 'https://tiles.openfreemap.org/styles/bright',
@@ -93,6 +96,7 @@
     { label: 'Downtown Brooklyn / DUMBO', sub: 'Brooklyn', lat: 40.6950, lon: -73.9885, zoom: 16.0 },
     { label: 'Astoria', sub: 'Queens', lat: 40.7645, lon: -73.9235, zoom: 16.0 },
     { label: 'Fordham', sub: 'Bronx', lat: 40.8615, lon: -73.8965, zoom: 16.0 },
+    { label: 'Van Cortlandt Park South', sub: 'Bronx', lat: 40.8842, lon: -73.8912, zoom: 16.0 },
     { label: 'St. George', sub: 'Staten Island', lat: 40.6430, lon: -74.0770, zoom: 16.0 },
   ];
 
@@ -110,8 +114,10 @@
     selectedSegmentKey: null,
     hintDismissed: false,
     rawSignKeys: new Set(),
-    streetDirs: new Map(),
-    blockPairDirs: new Map(),
+    rawNullKeys: new Set(),
+    coordSigns: [],      // signs with original DOT coordinates
+    nullSigns: [],       // signs with sign_x_coord IS NULL (resolved via CSCL intersection graph)
+    fetchedNullStreets: new Set(),
     segments: [],
     segmentById: new Map(),
     fetchedCells: new Set(),
@@ -130,6 +136,8 @@
     fetchingCount: 0,
     styleReady: false,
   };
+
+  const roadIndex = new ParkSnap.RoadIndex();
 
   function loadPref(k, fallback) {
     try {
@@ -158,16 +166,6 @@
 
   function getTheme() {
     return COLOR_THEMES[state.theme] || COLOR_THEMES.emerald;
-  }
-
-  function normStreet(str) {
-    if (!str) return '';
-    return str
-      .toUpperCase()
-      .replace(/AVENUE OF THE AMERICAS/g, '6 AVENUE')
-      .replace(/LAGUARDIA/g, 'LA GUARDIA')
-      .replace(/MACDOUGAL/g, 'MAC DOUGAL')
-      .replace(/[^A-Z0-9]/g, '');
   }
 
   function titleCase(str) {
@@ -203,46 +201,55 @@
   }
 
   /**
-   * Canonicalizes a 2-point LineString [[lon1,lat1], [lon2,lat2]] so that in MapLibre GL JS
-   * a POSITIVE `line-offset` ALWAYS shifts the line toward `side` ('N','S','E','W').
-   * In MapLibre, positive line-offset shifts to the RIGHT of the travel direction (p1 -> p2).
-   * Right-hand perpendicular of (dx, dy) in East-North coords is (dy, -dx).
+   * Expands abbreviated CSCL street names (e.g. "VAN CORTLANDT PARK S") to
+   * likely DOT on_street spellings (e.g. "VAN CORTLANDT PARK SOUTH").
    */
-  function canonicalizeForRightOffset(lat1, lon1, lat2, lon2, side) {
-    const cosL = Math.cos(((lat1 + lat2) / 2) * (Math.PI / 180));
-    const dx = (lon2 - lon1) * 111320 * cosL;
-    const dy = (lat2 - lat1) * ParkGeo.M_PER_LAT;
-    const rx = dy;
-    const ry = -dx;
-
-    const target =
-      side === 'N' ? [0, 1] :
-      side === 'S' ? [0, -1] :
-      side === 'E' ? [1, 0] :
-      side === 'W' ? [-1, 0] : null;
-
-    if (target) {
-      const dot = rx * target[0] + ry * target[1];
-      if (dot < 0) {
-        return [
-          [lon2, lat2],
-          [lon1, lat1],
-        ];
-      }
-    }
-    return [
-      [lon1, lat1],
-      [lon2, lat2],
+  function expandDotStreetNames(name) {
+    if (!name) return [];
+    const u = String(name).toUpperCase().replace(/\s+/g, ' ').trim();
+    const out = new Set([u]);
+    const repl = [
+      [/\bST$/, 'STREET'],
+      [/\bAVE$/, 'AVENUE'],
+      [/\bBLVD$/, 'BOULEVARD'],
+      [/\bPL$/, 'PLACE'],
+      [/\bRD$/, 'ROAD'],
+      [/\bDR$/, 'DRIVE'],
+      [/\bPKWY$/, 'PARKWAY'],
+      [/\bSQ$/, 'SQUARE'],
+      [/\bCT$/, 'COURT'],
+      [/\bLN$/, 'LANE'],
+      [/\bTER$/, 'TERRACE'],
+      [/\bS$/, 'SOUTH'],
+      [/\bN$/, 'NORTH'],
+      [/\bE$/, 'EAST'],
+      [/\bW$/, 'WEST'],
     ];
+    let exp = u;
+    for (const [pat, sub] of repl) exp = exp.replace(pat, sub);
+    out.add(exp);
+    const dirMap = [
+      [/^E\s+/, 'EAST '],
+      [/^W\s+/, 'WEST '],
+      [/^N\s+/, 'NORTH '],
+      [/^S\s+/, 'SOUTH '],
+    ];
+    let exp2 = exp;
+    for (const [pat, sub] of dirMap) exp2 = exp2.replace(pat, sub);
+    out.add(exp2);
+    let exp3 = u;
+    for (const [pat, sub] of dirMap) exp3 = exp3.replace(pat, sub);
+    out.add(exp3);
+    if (/\b6\s+(AVE|AVENUE)\b/.test(u)) out.add('AVENUE OF THE AMERICAS');
+    return Array.from(out);
   }
 
   // =========================================================
-  // Data Ingestion & Curb Segment Builder (Dual-Side Aware)
+  // Data Ingestion (CSCL Roadbeds + Coord Signs + Null Signs)
   // =========================================================
-  const blockMap = new Map();
   let segmentSeq = 1;
 
-  function addSignRecord(lat, lon, borough, onStreet, fromStreet, toStreet, side, dist, arrow, desc) {
+  function addCoordSign(lat, lon, borough, onStreet, fromStreet, toStreet, side, dist, arrow, desc) {
     const parsed = ParkParser.parseSign(desc);
     if (parsed.ignored) return;
     if (parsed.kind === 'info' && !parsed.clean) return;
@@ -251,25 +258,14 @@
     if (state.rawSignKeys.has(key)) return;
     state.rawSignKeys.add(key);
 
-    const blkKey = `${borough}|${onStreet}|${fromStreet}|${toStreet}|${side}`;
-    let blk = blockMap.get(blkKey);
-    if (!blk) {
-      blk = {
-        key: blkKey,
-        borough,
-        onStreet,
-        fromStreet,
-        toStreet,
-        normOn: normStreet(onStreet),
-        pairKey: [normStreet(fromStreet), normStreet(toStreet)].sort().join('|'),
-        side,
-        signs: [],
-      };
-      blockMap.set(blkKey, blk);
-    }
-    blk.signs.push({
+    state.coordSigns.push({
       lat,
       lon,
+      borough,
+      onStreet,
+      fromStreet,
+      toStreet,
+      side,
       dist: dist || 0,
       arrow: arrow || '',
       isDoubleArrow: /<[-]+>/.test(desc),
@@ -277,132 +273,191 @@
     });
   }
 
-  function loadSnapshot() {
-    const snap = window.NYC_SNAPSHOT;
-    if (!snap || !snap.signs) return;
-    const streets = snap.streets || [];
-    const descs = snap.descs || [];
-    for (let i = 0; i < snap.signs.length; i++) {
-      const s = snap.signs[i];
-      const lat = s[0];
-      const lon = s[1];
-      const borough = ParkGeo.formatBorough(s[2], lat);
-      addSignRecord(
-        lat,
-        lon,
-        borough,
-        streets[s[3]] || '',
-        streets[s[4]] || '',
-        streets[s[5]] || '',
-        s[6] || '',
-        s[7] || 0,
-        s[8] || '',
-        descs[s[9]] || ''
-      );
+  function addNullSign(borough, onStreet, fromStreet, toStreet, side, dist, arrow, desc) {
+    const parsed = ParkParser.parseSign(desc);
+    if (parsed.ignored) return;
+    if (parsed.kind === 'info' && !parsed.clean) return;
+
+    const key = `${borough}|${onStreet}|${fromStreet}|${toStreet}|${side}|${dist}|${parsed.raw}`;
+    if (state.rawNullKeys.has(key)) return;
+    state.rawNullKeys.add(key);
+
+    state.nullSigns.push({
+      borough,
+      onStreet,
+      fromStreet,
+      toStreet,
+      side,
+      dist: dist || 0,
+      arrow: arrow || '',
+      isDoubleArrow: /<[-]+>/.test(desc),
+      parsed,
+    });
+  }
+
+  function loadSnapshots() {
+    // 1. Load CSCL real roadbed polylines
+    const cscl = window.NYC_CSCL;
+    if (cscl && cscl.roads) {
+      const names = cscl.names || [];
+      for (let i = 0; i < cscl.roads.length; i++) {
+        const [rid, bcode, ni, trafdir, flat] = cscl.roads[i];
+        const coords = [];
+        for (let j = 0; j < flat.length; j += 2) {
+          coords.push([flat[j], flat[j + 1]]);
+        }
+        const sname = names[ni] || '';
+        const bname = ParkSnap.BORO_BY_CODE[String(bcode)] || '';
+        roadIndex.addRoad(rid, bcode, sname, coords, trafdir);
+        if (bname && sname) {
+          for (const alt of expandDotStreetNames(sname)) {
+            state.fetchedNullStreets.add(`${bname}|${alt}`);
+          }
+        }
+      }
     }
+
+    // 2. Load coordinate-bearing DOT signs
+    const snap = window.NYC_SNAPSHOT;
+    if (snap && snap.signs) {
+      const streets = snap.streets || [];
+      const descs = snap.descs || [];
+      for (let i = 0; i < snap.signs.length; i++) {
+        const s = snap.signs[i];
+        const lat = s[0];
+        const lon = s[1];
+        const borough = ParkGeo.formatBorough(s[2], lat);
+        addCoordSign(
+          lat,
+          lon,
+          borough,
+          streets[s[3]] || '',
+          streets[s[4]] || '',
+          streets[s[5]] || '',
+          s[6] || '',
+          s[7] || 0,
+          s[8] || '',
+          descs[s[9]] || ''
+        );
+      }
+    }
+
+    // 3. Load recovered NULL-coordinate DOT signs
+    const nullSnap = window.NYC_NULL_SIGNS;
+    if (nullSnap && nullSnap.signs) {
+      const streets = nullSnap.streets || [];
+      const descs = nullSnap.descs || [];
+      for (let i = 0; i < nullSnap.signs.length; i++) {
+        const s = nullSnap.signs[i];
+        addNullSign(
+          s[0],
+          streets[s[1]] || '',
+          streets[s[2]] || '',
+          streets[s[3]] || '',
+          s[4] || '',
+          s[5] || 0,
+          s[6] || '',
+          descs[s[7]] || ''
+        );
+      }
+    }
+
     rebuildSegments();
   }
 
-  function computeDirections() {
-    state.streetDirs.clear();
-    state.blockPairDirs.clear();
-    const streetAcc = new Map();
-
-    for (const blk of blockMap.values()) {
-      if (blk.signs.length < 2) continue;
-      const sorted = [...blk.signs].sort((a, b) => a.dist - b.dist);
-      const first = sorted[0];
-      const last = sorted[sorted.length - 1];
-      const d = ParkGeo.distMeters(first.lat, first.lon, last.lat, last.lon);
-      if (d < 6) continue;
-      let dLat = (last.lat - first.lat) / d;
-      let dLon = (last.lon - first.lon) / d;
-      if (dLon < 0 || (Math.abs(dLon) < 1e-6 && dLat < 0)) {
-        dLat = -dLat;
-        dLon = -dLon;
-      }
-
-      // Store normalized block-pair direction so opposite sides borrow exact angle & span!
-      const pairId = `${blk.borough}|${blk.normOn}|${blk.pairKey}`;
-      if (!state.blockPairDirs.has(pairId) || d > state.blockPairDirs.get(pairId).len) {
-        state.blockPairDirs.set(pairId, { dLat, dLon, len: d });
-      }
-
-      const sk = `${blk.borough}|${blk.normOn}`;
-      const cur = streetAcc.get(sk) || { dLat: 0, dLon: 0, n: 0 };
-      cur.dLat += dLat;
-      cur.dLon += dLon;
-      cur.n += 1;
-      streetAcc.set(sk, cur);
-    }
-
-    for (const [k, v] of streetAcc.entries()) {
-      const len = Math.hypot(v.dLat, v.dLon) || 1;
-      state.streetDirs.set(k, [v.dLat / len, v.dLon / len]);
-    }
-  }
-
+  /**
+   * Snaps EVERY sign (both coordinate-bearing & recovered NULL-coordinate)
+   * onto real NYC CSCL roadbed polylines and slices continuous curved curbs
+   * corner-to-corner along each (road.id, side).
+   */
   function rebuildSegments() {
-    computeDirections();
+    // Map "roadId|side" -> { road, side, entries: [...] }
+    const snappedGroups = new Map();
+
+    function pushSnapped(road, t, sign) {
+      const gk = `${road.id}|${sign.side || 'N'}`;
+      let grp = snappedGroups.get(gk);
+      if (!grp) {
+        grp = { road, side: sign.side || 'N', entries: [] };
+        snappedGroups.set(gk, grp);
+      }
+      grp.entries.push({
+        t,
+        dist: sign.dist,
+        isDoubleArrow: sign.isDoubleArrow,
+        onStreet: sign.onStreet,
+        fromStreet: sign.fromStreet,
+        toStreet: sign.toStreet,
+        borough: sign.borough,
+        parsed: sign.parsed,
+      });
+    }
+
+    // 1. Snap coordinate-bearing signs onto real CSCL centerlines (drops wild outliers > 55m from street!)
+    for (let i = 0; i < state.coordSigns.length; i++) {
+      const s = state.coordSigns[i];
+      if (!s._snap || s._roadCount !== roadIndex.roads.length) {
+        // Re-snap only when new CSCL roads were added for that area
+        if (!s._snap) {
+          const sn = roadIndex.snapPoint(s.lat, s.lon, s.borough, s.onStreet);
+          if (sn) {
+            s._snap = { roadId: sn.road.id, t: sn.t };
+          }
+        }
+      }
+      if (!s._snap) continue;
+      const road = roadIndex.roadById.get(s._snap.roadId);
+      if (!road) continue;
+      pushSnapped(road, s._snap.t, s);
+    }
+
+    // 2. Geocode NULL-coordinate signs along real CSCL intersection graphs (fixes Van Cortlandt Park South North side!)
+    for (let i = 0; i < state.nullSigns.length; i++) {
+      const s = state.nullSigns[i];
+      if (!s._snap && s._triedRoadCount !== roadIndex.roads.length) {
+        s._triedRoadCount = roadIndex.roads.length;
+        const loc = roadIndex.locateNullSign(s.borough, s.onStreet, s.fromStreet, s.toStreet, s.dist);
+        if (loc) {
+          s._snap = { roadId: loc.road.id, t: loc.t };
+        }
+      }
+      if (!s._snap) continue;
+      const road = roadIndex.roadById.get(s._snap.roadId);
+      if (!road) continue;
+      pushSnapped(road, s._snap.t, s);
+    }
+
+    // 3. Emit exact curved curb polylines sliced along each CSCL blockface
     const nextSegments = [];
     const nextById = new Map();
     const oldSelectedKey = state.selectedSegmentKey || null;
     state.selectedSegmentId = null;
 
-    for (const blk of blockMap.values()) {
-      const sorted = [...blk.signs].sort((a, b) => a.dist - b.dist);
-      if (sorted.length === 0) continue;
+    for (const grp of snappedGroups.values()) {
+      const { road, side, entries } = grp;
+      const L = road.total;
+      entries.sort((a, b) => a.t - b.t);
 
-      // Determine true street direction: 1) this blockside, 2) opposite side of same block, 3) same street avg, 4) side guess
-      let dirLat = 0;
-      let dirLon = 0;
-      if (sorted.length >= 2) {
-        const first = sorted[0];
-        const last = sorted[sorted.length - 1];
-        const d = ParkGeo.distMeters(first.lat, first.lon, last.lat, last.lon);
-        if (d > 5) {
-          dirLat = last.lat - first.lat;
-          dirLon = last.lon - first.lon;
-        }
-      }
-      const pairInfo = state.blockPairDirs.get(`${blk.borough}|${blk.normOn}|${blk.pairKey}`);
-      if (dirLat === 0 && dirLon === 0 && pairInfo) {
-        dirLat = pairInfo.dLat;
-        dirLon = pairInfo.dLon;
-      }
-      if (dirLat === 0 && dirLon === 0) {
-        const avg = state.streetDirs.get(`${blk.borough}|${blk.normOn}`);
-        if (avg) {
-          dirLat = avg[0];
-          dirLon = avg[1];
-        } else if (blk.side === 'N' || blk.side === 'S') {
-          dirLat = 0;
-          dirLon = 1;
-        } else {
-          dirLat = 1;
-          dirLon = 0;
-        }
-      }
-
-      // Cluster signs within ~10m on the same blockside (same pole)
+      // Cluster signs within 9m along the roadbed into a single signpost/pole
       const poles = [];
-      for (const s of sorted) {
-        const lastPole = poles[poles.length - 1];
-        if (lastPole && ParkGeo.distMeters(lastPole.lat, lastPole.lon, s.lat, s.lon) < 10) {
-          lastPole.rules.push(s.parsed);
-          if (s.isDoubleArrow) lastPole.isDoubleArrow = true;
-          const n = lastPole.count + 1;
-          lastPole.lat = (lastPole.lat * lastPole.count + s.lat) / n;
-          lastPole.lon = (lastPole.lon * lastPole.count + s.lon) / n;
-          lastPole.count = n;
+      for (const e of entries) {
+        const last = poles[poles.length - 1];
+        if (last && Math.abs(e.t - last.t) < 9.5) {
+          last.rules.push(e.parsed);
+          if (e.isDoubleArrow) last.isDoubleArrow = true;
+          const n = last.count + 1;
+          last.t = (last.t * last.count + e.t) / n;
+          last.count = n;
         } else {
           poles.push({
-            lat: s.lat,
-            lon: s.lon,
-            dist: s.dist,
+            t: e.t,
             count: 1,
-            isDoubleArrow: s.isDoubleArrow,
-            rules: [s.parsed],
+            isDoubleArrow: e.isDoubleArrow,
+            onStreet: e.onStreet || road.name,
+            fromStreet: e.fromStreet,
+            toStreet: e.toStreet,
+            borough: e.borough || road.boro,
+            rules: [e.parsed],
           });
         }
       }
@@ -411,118 +466,73 @@
       for (const p of poles) {
         const seenR = new Set();
         p.rules = p.rules.filter((r) => {
-          const rk = r.raw;
-          if (seenR.has(rk)) return false;
-          seenR.add(rk);
+          if (seenR.has(r.raw)) return false;
+          seenR.add(r.raw);
           return true;
         });
       }
+
+      const EDGE_PAD = Math.min(2.8, L * 0.08);
 
       for (let i = 0; i < poles.length; i++) {
         const pole = poles[i];
         const hasUsefulRule = pole.rules.some((r) => r.category !== 'info' || !r.ignored);
         if (!hasUsefulRule) continue;
 
-        const cosL = Math.cos((pole.lat * Math.PI) / 180);
-        const dirLenM = Math.hypot(dirLon * 111320 * cosL, dirLat * ParkGeo.M_PER_LAT) || 1;
-        const ux = (dirLon * 111320 * cosL) / dirLenM;
-        const uy = (dirLat * ParkGeo.M_PER_LAT) / dirLenM;
+        const isBlockWide = pole.isDoubleArrow || pole.rules.some((r) => r.kind === 'asp' || r.kind === 'meter');
 
-        let pStartLat = pole.lat;
-        let pStartLon = pole.lon;
-        let pEndLat = pole.lat;
-        let pEndLon = pole.lon;
+        let tStart = i === 0 ? EDGE_PAD : (poles[i - 1].t + pole.t) / 2;
+        let tEnd = i === poles.length - 1 ? L - EDGE_PAD : (pole.t + poles[i + 1].t) / 2;
 
-        if (poles.length === 1) {
-          // Smarter block-presence span for single-pole blocks (especially <-> ASP/meter signs!)
-          const isBlockWide = pole.isDoubleArrow || pole.rules.some((r) => r.kind === 'asp' || r.kind === 'meter');
-          const half = isBlockWide ? Math.min(26, pairInfo ? Math.max(16, pairInfo.len * 0.35) : 24) : 11;
-          pStartLat = pole.lat - (uy * half) / ParkGeo.M_PER_LAT;
-          pStartLon = pole.lon - (ux * half) / (111320 * cosL);
-          pEndLat = pole.lat + (uy * half) / ParkGeo.M_PER_LAT;
-          pEndLon = pole.lon + (ux * half) / (111320 * cosL);
-        } else {
-          if (i > 0) {
-            const prev = poles[i - 1];
-            const dPrev = ParkGeo.distMeters(prev.lat, prev.lon, pole.lat, pole.lon);
-            if (dPrev <= 220) {
-              pStartLat = (prev.lat + pole.lat) / 2;
-              pStartLon = (prev.lon + pole.lon) / 2;
-            } else {
-              const frac = 20 / dPrev;
-              pStartLat = pole.lat - (pole.lat - prev.lat) * frac;
-              pStartLon = pole.lon - (pole.lon - prev.lon) * frac;
-            }
-          } else {
-            const next = poles[i + 1];
-            const dNext = ParkGeo.distMeters(pole.lat, pole.lon, next.lat, next.lon);
-            if (dNext > 3) {
-              const ext = Math.min(12, dNext * 0.35) / dNext;
-              pStartLat = pole.lat - (next.lat - pole.lat) * ext;
-              pStartLon = pole.lon - (next.lon - pole.lon) * ext;
-            }
-          }
-
-          if (i < poles.length - 1) {
-            const next = poles[i + 1];
-            const dNext = ParkGeo.distMeters(pole.lat, pole.lon, next.lat, next.lon);
-            if (dNext <= 220) {
-              pEndLat = (pole.lat + next.lat) / 2;
-              pEndLon = (pole.lon + next.lon) / 2;
-            } else {
-              const frac = 20 / dNext;
-              pEndLat = pole.lat + (next.lat - pole.lat) * frac;
-              pEndLon = pole.lon + (next.lon - pole.lon) * frac;
-            }
-          } else {
-            const prev = poles[i - 1];
-            const dPrev = ParkGeo.distMeters(prev.lat, prev.lon, pole.lat, pole.lon);
-            if (dPrev > 3) {
-              const ext = Math.min(12, dPrev * 0.35) / dPrev;
-              pEndLat = pole.lat + (pole.lat - prev.lat) * ext;
-              pEndLon = pole.lon + (pole.lon - prev.lon) * ext;
-            }
-          }
-
-          // Minimum visible length
-          const segLen = ParkGeo.distMeters(pStartLat, pStartLon, pEndLat, pEndLon);
-          if (segLen < 12) {
-            pStartLat = pole.lat - (uy * 6.5) / ParkGeo.M_PER_LAT;
-            pStartLon = pole.lon - (ux * 6.5) / (111320 * cosL);
-            pEndLat = pole.lat + (uy * 6.5) / ParkGeo.M_PER_LAT;
-            pEndLon = pole.lon + (ux * 6.5) / (111320 * cosL);
-          }
+        // If a single localized corner/point sign sits far from the rest of the block, keep it reasonable instead of painting 200m
+        if (i === 0 && !isBlockWide && pole.t > 45 && poles.length > 1) {
+          tStart = Math.max(EDGE_PAD, pole.t - 18);
+        }
+        if (i === poles.length - 1 && !isBlockWide && L - pole.t > 45 && poles.length > 1) {
+          tEnd = Math.min(L - EDGE_PAD, pole.t + 18);
         }
 
-        // Pull both ends slightly inward (2.2m) from intersection midpoints for cleaner corners
-        const fullLen = ParkGeo.distMeters(pStartLat, pStartLon, pEndLat, pEndLon);
-        if (fullLen > 14) {
-          const trim = 1.6 / fullLen;
-          const dLa = pEndLat - pStartLat;
-          const dLo = pEndLon - pStartLon;
-          pStartLat += dLa * trim;
-          pStartLon += dLo * trim;
-          pEndLat -= dLa * trim;
-          pEndLon -= dLo * trim;
+        // Single pole on a block: extend whole blockface if ASP / meter / double-arrow (solves short disconnected stubs!)
+        if (poles.length === 1 && !isBlockWide && L > 75) {
+          tStart = Math.max(EDGE_PAD, pole.t - 22);
+          tEnd = Math.min(L - EDGE_PAD, pole.t + 22);
         }
 
-        const coords = canonicalizeForRightOffset(pStartLat, pStartLon, pEndLat, pEndLon, blk.side);
-        const segKey = `${blk.key}|${pole.dist}|${pole.lat.toFixed(4)}|${pole.lon.toFixed(4)}`;
+        if (tEnd - tStart < 7) {
+          const mid = (tStart + tEnd) / 2;
+          tStart = Math.max(0.5, mid - 3.8);
+          tEnd = Math.min(L - 0.5, mid + 3.8);
+        }
+
+        const sliced = ParkSnap.slicePolyline(road.coords, road.cum, tStart, tEnd);
+        if (!sliced || sliced.length < 2) continue;
+
+        const coords = ParkSnap.canonicalizePolylineForRightOffset(sliced, side);
+
+        let minLat = Infinity, maxLat = -Infinity, minLon = Infinity, maxLon = -Infinity;
+        for (const [lo, la] of coords) {
+          if (la < minLat) minLat = la;
+          if (la > maxLat) maxLat = la;
+          if (lo < minLon) minLon = lo;
+          if (lo > maxLon) maxLon = lo;
+        }
+
+        const segKey = `${road.id}|${side}|${Math.round(pole.t)}`;
         const seg = {
           id: segmentSeq++,
           key: segKey,
-          borough: blk.borough,
-          onStreet: blk.onStreet,
-          fromStreet: blk.fromStreet,
-          toStreet: blk.toStreet,
-          side: blk.side,
-          lat: (pStartLat + pEndLat) / 2,
-          lon: (pStartLon + pEndLon) / 2,
-          minLat: Math.min(pStartLat, pEndLat),
-          maxLat: Math.max(pStartLat, pEndLat),
-          minLon: Math.min(pStartLon, pEndLon),
-          maxLon: Math.max(pStartLon, pEndLon),
-          coords, // [[lon, lat], [lon, lat]] oriented for positive right-side line-offset!
+          borough: pole.borough || road.boro,
+          onStreet: pole.onStreet || road.name,
+          fromStreet: pole.fromStreet,
+          toStreet: pole.toStreet,
+          side,
+          lat: (minLat + maxLat) / 2,
+          lon: (minLon + maxLon) / 2,
+          minLat,
+          maxLat,
+          minLon,
+          maxLon,
+          coords, // exact CSCL curve vertices oriented for right-side line-offset!
           rules: pole.rules,
           status: 'free',
           reason: '',
@@ -558,14 +568,12 @@
   map.addControl(
     new maplibregl.AttributionControl({
       compact: true,
-      customAttribution: 'Parking Data: NYC DOT',
+      customAttribution: 'Parking Data: NYC DOT & CSCL',
     }),
     'bottom-right'
   );
 
-  // User search pin marker
   let pinMarker = null;
-  // Crisp desktop hover popup
   const hoverPopup = new maplibregl.Popup({
     closeButton: false,
     closeOnClick: false,
@@ -573,7 +581,6 @@
     offset: 12,
   });
 
-  // Pixel-space dual-side offset keeps BOTH sides of every street cleanly separated at ALL zooms!
   const LINE_OFFSET_EXPR = [
     'interpolate', ['linear'], ['zoom'],
     13.5, 2.0,
@@ -620,16 +627,12 @@
     const layers = map.getStyle().layers || [];
     const isBright = state.mapStyle === 'bright';
 
-    // Hide cluttered commercial POI icons (churches, shops, etc.) for calm Apple/Google Maps clarity
     for (const layer of layers) {
       const id = layer.id;
       if (id === 'poi_r20' || id === 'poi_r7' || id === 'poi_r1' || id === 'road_oneway' || id === 'road_oneway_opposite') {
-        try {
-          map.setLayoutProperty(id, 'visibility', 'none');
-        } catch {}
+        try { map.setLayoutProperty(id, 'visibility', 'none'); } catch {}
       }
       if (isBright) {
-        // Gentle Apple Maps daylight tuning
         if (id === 'background') {
           try { map.setPaintProperty(id, 'background-color', '#f4f3ef'); } catch {}
         }
@@ -648,7 +651,6 @@
 
   function findLabelInsertAnchor() {
     const layers = map.getStyle().layers || [];
-    // Insert curbs right BELOW road names & place labels so street names always float crisply ON TOP!
     for (const preferred of ['highway-name-minor', 'highway-name-major', 'road_label', 'transportation_name_minor']) {
       if (layers.some((l) => l.id === preferred)) return preferred;
     }
@@ -667,17 +669,13 @@
       });
     }
 
-    // Subtle white halo behind curbs so colors stay crisp against gray roads & parks
     map.addLayer(
       {
         id: 'curbs-casing',
         type: 'line',
         source: 'curbs',
         minzoom: MIN_CURB_ZOOM,
-        layout: {
-          'line-cap': 'round',
-          'line-join': 'round',
-        },
+        layout: { 'line-cap': 'round', 'line-join': 'round' },
         paint: {
           'line-color': 'rgba(255, 255, 255, 0.92)',
           'line-width': CASING_WIDTH_EXPR,
@@ -688,7 +686,6 @@
       beforeId
     );
 
-    // Selected curb strong dark outer highlight ring
     map.addLayer(
       {
         id: 'curbs-selected',
@@ -696,18 +693,10 @@
         source: 'curbs',
         minzoom: MIN_CURB_ZOOM,
         filter: ['==', ['get', 'id'], -1],
-        layout: {
-          'line-cap': 'round',
-          'line-join': 'round',
-        },
+        layout: { 'line-cap': 'round', 'line-join': 'round' },
         paint: {
           'line-color': '#0f172a',
-          'line-width': [
-            'interpolate', ['linear'], ['zoom'],
-            14, 7.5,
-            16, 10.5,
-            18, 14.5,
-          ],
+          'line-width': ['interpolate', ['linear'], ['zoom'], 14, 7.5, 16, 10.5, 18, 14.5],
           'line-offset': LINE_OFFSET_EXPR,
           'line-opacity': 0.9,
         },
@@ -715,7 +704,6 @@
       beforeId
     );
 
-    // Main color-coded curb lines (drawn below street name labels!)
     map.addLayer(
       {
         id: 'curbs-main',
@@ -725,13 +713,7 @@
         layout: {
           'line-cap': 'round',
           'line-join': 'round',
-          'line-sort-key': [
-            'match', ['get', 'status'],
-            'free', 3,
-            'meter', 2,
-            'banned', 1,
-            0,
-          ],
+          'line-sort-key': ['match', ['get', 'status'], 'free', 3, 'meter', 2, 'banned', 1, 0],
         },
         paint: {
           'line-color': colorMatchExpr(),
@@ -743,24 +725,18 @@
       beforeId
     );
 
-    // Invisible wide hit-target layer for effortless phone tapping
-    map.addLayer(
-      {
-        id: 'curbs-hit',
-        type: 'line',
-        source: 'curbs',
-        minzoom: MIN_CURB_ZOOM,
-        layout: {
-          'line-cap': 'round',
-          'line-join': 'round',
-        },
-        paint: {
-          'line-color': 'rgba(0,0,0,0)',
-          'line-width': 15,
-          'line-offset': LINE_OFFSET_EXPR,
-        },
-      }
-    );
+    map.addLayer({
+      id: 'curbs-hit',
+      type: 'line',
+      source: 'curbs',
+      minzoom: MIN_CURB_ZOOM,
+      layout: { 'line-cap': 'round', 'line-join': 'round' },
+      paint: {
+        'line-color': 'rgba(0,0,0,0)',
+        'line-width': 15,
+        'line-offset': LINE_OFFSET_EXPR,
+      },
+    });
 
     wireMapLayerEvents();
     state.styleReady = true;
@@ -875,22 +851,13 @@
 
       features.push({
         type: 'Feature',
-        properties: {
-          id: seg.id,
-          status: ev.status,
-        },
-        geometry: {
-          type: 'LineString',
-          coordinates: seg.coords,
-        },
+        properties: { id: seg.id, status: ev.status },
+        geometry: { type: 'LineString', coordinates: seg.coords },
       });
     }
 
     if (state.styleReady && map.getSource('curbs')) {
-      map.getSource('curbs').setData({
-        type: 'FeatureCollection',
-        features,
-      });
+      map.getSource('curbs').setData({ type: 'FeatureCollection', features });
       if (map.getLayer('curbs-selected')) {
         map.setFilter('curbs-selected', ['==', ['get', 'id'], state.selectedSegmentId || -1]);
       }
@@ -944,20 +911,16 @@
     state.styleReady = false;
     map.setStyle(STYLE_URLS[state.mapStyle]);
     map.once('styledata', () => {
-      // Wait for full style readiness before re-attaching curb layers
       const check = () => {
-        if (map.isStyleLoaded()) {
-          installCurbLayers();
-        } else {
-          setTimeout(check, 60);
-        }
+        if (map.isStyleLoaded()) installCurbLayers();
+        else setTimeout(check, 60);
       };
       check();
     });
   }
 
   // =========================================================
-  // Live NYC Open Data Fetching for Outside-Snapshot Areas
+  // Live Fetching: CSCL Roadbeds + Coord Signs + NULL-Coord Signs
   // =========================================================
   function isCoveredBySnapshot(lat, lon) {
     for (const [la1, lo1, la2, lo2] of state.preloadedBounds) {
@@ -997,6 +960,8 @@
 
     if (toFetch.length === 0) return;
 
+    // Slight pad so CSCL intersection nodes just outside the viewport resolve cleanly
+    const pad = 0.0025;
     const qMinLat = Math.min(...toFetch.map((x) => x[0]));
     const qMinLon = Math.min(...toFetch.map((x) => x[1]));
     const qMaxLat = Math.max(...toFetch.map((x) => x[2]));
@@ -1009,19 +974,50 @@
     const ymin = Math.floor(Math.min(p1.y, p2.y));
     const ymax = Math.ceil(Math.max(p1.y, p2.y));
 
-    const where = `record_type='Current' AND sign_x_coord>=${xmin} AND sign_x_coord<=${xmax} AND sign_y_coord>=${ymin} AND sign_y_coord<=${ymax} AND sign_description IS NOT NULL`;
-    const select = 'borough,on_street,from_street,to_street,side_of_street,distance_from_intersection,arrow_direction,sign_x_coord,sign_y_coord,sign_description';
-    const url = `${API_URL}?$select=${encodeURIComponent(select)}&$where=${encodeURIComponent(where)}&$limit=8000`;
+    const csclWhere = `within_box(the_geom,${(qMaxLat + pad).toFixed(5)},${(qMinLon - pad).toFixed(5)},${(qMinLat - pad).toFixed(5)},${(qMaxLon + pad).toFixed(5)}) AND rw_type='1'`;
+    const csclUrl = `${CSCL_URL}?$select=${encodeURIComponent('physicalid,boroughcode,full_street_name,stname_label,trafdir,the_geom')}&$where=${encodeURIComponent(csclWhere)}&$limit=4000`;
+
+    const dotWhere = `record_type='Current' AND sign_x_coord>=${xmin} AND sign_x_coord<=${xmax} AND sign_y_coord>=${ymin} AND sign_y_coord<=${ymax} AND sign_description IS NOT NULL`;
+    const dotSelect = 'borough,on_street,from_street,to_street,side_of_street,distance_from_intersection,arrow_direction,sign_x_coord,sign_y_coord,sign_description';
+    const dotUrl = `${API_URL}?$select=${encodeURIComponent(dotSelect)}&$where=${encodeURIComponent(dotWhere)}&$limit=8000`;
 
     state.fetchingCount++;
     setDataStatus('Loading NYC DOT…', true);
 
     try {
-      const resp = await fetch(url);
-      if (!resp.ok) throw new Error('API error');
-      const rows = await resp.json();
-      let added = 0;
-      for (const r of rows) {
+      const [csclResp, dotResp] = await Promise.all([fetch(csclUrl), fetch(dotUrl)]);
+      if (!csclResp.ok || !dotResp.ok) throw new Error('API error');
+      const [csclRows, dotRows] = await Promise.all([csclResp.json(), dotResp.json()]);
+
+      let changed = false;
+      const newNullQueriesByBoro = new Map();
+
+      // 1. Add real CSCL roadbeds first so signs immediately snap to curves
+      for (const r of csclRows) {
+        const parts = (r.the_geom && r.the_geom.coordinates) || [];
+        const bcode = String(r.boroughcode || '');
+        const bname = ParkSnap.BORO_BY_CODE[bcode] || '';
+        const sname = (r.full_street_name || r.stname_label || '').replace(/\s+/g, ' ').trim();
+        if (!sname) continue;
+        for (let pi = 0; pi < parts.length; pi++) {
+          if (roadIndex.addRoad(`${r.physicalid}_${pi}`, bcode, sname, parts[pi], r.trafdir)) {
+            changed = true;
+          }
+        }
+        if (bname) {
+          for (const alt of expandDotStreetNames(sname)) {
+            const nk = `${bname}|${alt}`;
+            if (!state.fetchedNullStreets.has(nk)) {
+              state.fetchedNullStreets.add(nk);
+              if (!newNullQueriesByBoro.has(bname)) newNullQueriesByBoro.set(bname, []);
+              newNullQueriesByBoro.get(bname).push(alt);
+            }
+          }
+        }
+      }
+
+      // 2. Add coordinate-bearing DOT signs
+      for (const r of dotRows) {
         const desc = (r.sign_description || '').trim();
         if (!desc || /PAY-BY-CELL|DESTINATION PANEL|ROUTE PANEL|BOTTOM LOCATION PANEL|SHARED E-SCOOTER|DESCRIPTION NOT AVAILABLE/i.test(desc)) {
           continue;
@@ -1036,13 +1032,53 @@
         const dist = parseInt(r.distance_from_intersection || '0', 10) || 0;
         const arrow = (r.arrow_direction || '').trim().slice(0, 1).toUpperCase();
         const cleanDesc = desc.split('(SUPERSEDES')[0].split('(SUPERSEDED')[0].trim();
-        addSignRecord(ll.lat, ll.lon, ParkGeo.formatBorough(r.borough, ll.lat), onSt, fromSt, toSt, side, dist, arrow, cleanDesc);
-        added++;
+        addCoordSign(ll.lat, ll.lon, ParkGeo.formatBorough(r.borough, ll.lat), onSt, fromSt, toSt, side, dist, arrow, cleanDesc);
+        changed = true;
       }
-      if (added > 0) {
+
+      // 3. Render immediately, then also fetch NULL-coordinate signs (e.g. Van Cortlandt Park South North/Thursday side!)
+      if (changed) {
         rebuildSegments();
         renderCurbs();
       }
+
+      const nullFetches = [];
+      for (const [bname, streetList] of newNullQueriesByBoro.entries()) {
+        for (let i = 0; i < streetList.length; i += 40) {
+          const batch = streetList.slice(i, i + 40);
+          const quoted = batch.map((s) => `'${s.replace(/'/g, "''")}'`).join(',');
+          const nWhere = `record_type='Current' AND sign_x_coord IS NULL AND borough='${bname}' AND on_street IN (${quoted}) AND sign_description IS NOT NULL`;
+          const nUrl = `${API_URL}?$select=${encodeURIComponent('borough,on_street,from_street,to_street,side_of_street,distance_from_intersection,arrow_direction,sign_description')}&$where=${encodeURIComponent(nWhere)}&$limit=4000`;
+          nullFetches.push(fetch(nUrl).then((res) => (res.ok ? res.json() : [])).catch(() => []));
+        }
+      }
+
+      if (nullFetches.length > 0) {
+        const nullBatches = await Promise.all(nullFetches);
+        let nullAdded = 0;
+        for (const rows of nullBatches) {
+          for (const r of rows) {
+            const desc = (r.sign_description || '').trim();
+            if (!desc || /PAY-BY-CELL|DESTINATION PANEL|ROUTE PANEL|BOTTOM LOCATION PANEL|SHARED E-SCOOTER|DESCRIPTION NOT AVAILABLE/i.test(desc)) {
+              continue;
+            }
+            const onSt = (r.on_street || '').replace(/\s+/g, ' ').trim();
+            const fromSt = (r.from_street || '').replace(/\s+/g, ' ').trim();
+            const toSt = (r.to_street || '').replace(/\s+/g, ' ').trim();
+            const side = (r.side_of_street || '').trim().slice(0, 1).toUpperCase();
+            const dist = parseInt(r.distance_from_intersection || '0', 10) || 0;
+            const arrow = (r.arrow_direction || '').trim().slice(0, 1).toUpperCase();
+            const cleanDesc = desc.split('(SUPERSEDES')[0].split('(SUPERSEDED')[0].trim();
+            addNullSign(r.borough || '', onSt, fromSt, toSt, side, dist, arrow, cleanDesc);
+            nullAdded++;
+          }
+        }
+        if (nullAdded > 0) {
+          rebuildSegments();
+          renderCurbs();
+        }
+      }
+
       setDataStatus('NYC DOT Live', false);
     } catch {
       for (const t of toFetch) state.fetchedCells.delete(t[4]);
@@ -1567,7 +1603,6 @@
 
     document.getElementById('detail-close').addEventListener('click', closeDetailSheet);
 
-    // Map controls
     const styleBtn = document.getElementById('btn-map-style');
     styleBtn.classList.toggle('is-minimal', state.mapStyle === 'minimal');
     styleBtn.addEventListener('click', toggleMapStyle);
@@ -1621,7 +1656,7 @@
   }
 
   // Boot!
-  loadSnapshot();
+  loadSnapshots();
   applyTheme(state.theme);
   syncTimeUI();
   wireUI();
