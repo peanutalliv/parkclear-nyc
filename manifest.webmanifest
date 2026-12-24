@@ -1,0 +1,16 @@
+{
+  "name": "ParkClear NYC",
+  "short_name": "ParkClear",
+  "description": "Simple color-coded New York City parking map using official NYC DOT parking rules and alternate side parking data.",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#ffffff",
+  "theme_color": "#10b981",
+  "icons": [
+    {
+      "src": "apple-touch-icon.png",
+      "sizes": "180x180",
+      "type": "image/png"
+    }
+  ]
+}
