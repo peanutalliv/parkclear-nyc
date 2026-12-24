@@ -96,6 +96,7 @@
     { label: 'Downtown Brooklyn / DUMBO', sub: 'Brooklyn', lat: 40.6950, lon: -73.9885, zoom: 16.0 },
     { label: 'Astoria', sub: 'Queens', lat: 40.7645, lon: -73.9235, zoom: 16.0 },
     { label: 'Fordham', sub: 'Bronx', lat: 40.8615, lon: -73.8965, zoom: 16.0 },
+    { label: 'Goulden Ave (Lehman College)', sub: 'Bronx', lat: 40.8732, lon: -73.8942, zoom: 16.0 },
     { label: 'Van Cortlandt Park South', sub: 'Bronx', lat: 40.8842, lon: -73.8912, zoom: 16.0 },
     { label: 'St. George', sub: 'Staten Island', lat: 40.6430, lon: -74.0770, zoom: 16.0 },
   ];
@@ -394,10 +395,57 @@
       });
     }
 
-    // 1. Snap coordinate-bearing signs onto real CSCL centerlines (drops wild outliers > 55m from street!)
+    // 0. Auto-detect stuck/collapsed DOT blockfaces (e.g., Goulden Ave East side where 20+ signs from 0–1800 ft
+    //    all share the same coordinate!) and mark them to be geocoded along CSCL via distance_from_intersection.
+    const blkCheck = new Map();
     for (let i = 0; i < state.coordSigns.length; i++) {
       const s = state.coordSigns[i];
-      if (!s._snap) {
+      const bk = `${s.borough}|${s.onStreet}|${s.fromStreet}|${s.toStreet}|${s.side}`;
+      let rec = blkCheck.get(bk);
+      if (!rec) {
+        rec = { minD: s.dist, maxD: s.dist, minLat: s.lat, maxLat: s.lat, minLon: s.lon, maxLon: s.lon, signs: [] };
+        blkCheck.set(bk, rec);
+      }
+      if (s.dist < rec.minD) rec.minD = s.dist;
+      if (s.dist > rec.maxD) rec.maxD = s.dist;
+      if (s.lat < rec.minLat) rec.minLat = s.lat;
+      if (s.lat > rec.maxLat) rec.maxLat = s.lat;
+      if (s.lon < rec.minLon) rec.minLon = s.lon;
+      if (s.lon > rec.maxLon) rec.maxLon = s.lon;
+      rec.signs.push(s);
+    }
+    for (const rec of blkCheck.values()) {
+      const dSpanFt = rec.maxD - rec.minD;
+      const spreadM = ParkSnap.distM(rec.minLat, rec.minLon, rec.maxLat, rec.maxLon);
+      const isStuck = dSpanFt >= 55 && spreadM < 12;
+      for (let j = 0; j < rec.signs.length; j++) {
+        if (rec.signs[j]._stuck !== isStuck) {
+          rec.signs[j]._stuck = isStuck;
+          rec.signs[j]._snap = null;
+          rec.signs[j]._triedRoadCount = -1;
+        }
+      }
+    }
+
+    // 1. Snap coordinate-bearing signs onto real CSCL centerlines (or re-geocode stuck blocks along CSCL!)
+    for (let i = 0; i < state.coordSigns.length; i++) {
+      const s = state.coordSigns[i];
+      if (s._stuck) {
+        if ((!s._snap || s._isFallback) && s._triedRoadCount !== roadIndex.roads.length) {
+          s._triedRoadCount = roadIndex.roads.length;
+          const loc = roadIndex.locateNullSign(s.borough, s.onStreet, s.fromStreet, s.toStreet, s.dist);
+          if (loc) {
+            s._snap = { roadId: loc.road.id, t: loc.t };
+            s._isFallback = false;
+          } else if (!s._snap) {
+            const fb = roadIndex.snapPoint(s.lat, s.lon, s.borough, s.onStreet);
+            if (fb) {
+              s._snap = { roadId: fb.road.id, t: fb.t };
+              s._isFallback = true;
+            }
+          }
+        }
+      } else if (!s._snap) {
         const sn = roadIndex.snapPoint(s.lat, s.lon, s.borough, s.onStreet);
         if (sn) {
           s._snap = { roadId: sn.road.id, t: sn.t };
@@ -874,18 +922,20 @@
     if (map.getZoom() < LIVE_FETCH_ZOOM) return;
     const b = map.getBounds();
     const step = 0.008;
-    const lat0 = Math.floor(b.getSouth() / step) * step;
-    const lat1 = Math.floor(b.getNorth() / step) * step;
-    const lon0 = Math.floor(b.getWest() / step) * step;
-    const lon1 = Math.floor(b.getEast() / step) * step;
+    const row0 = Math.floor(b.getSouth() / step);
+    const row1 = Math.floor(b.getNorth() / step);
+    const col0 = Math.floor(b.getWest() / step);
+    const col1 = Math.floor(b.getEast() / step);
 
     const toFetch = [];
-    for (let la = lat0; la <= lat1; la += step) {
-      for (let lo = lon0; lo <= lon1; lo += step) {
+    for (let r = row0; r <= row1; r++) {
+      for (let c = col0; c <= col1; c++) {
+        const la = r * step;
+        const lo = c * step;
         const midLat = la + step / 2;
         const midLon = lo + step / 2;
         if (isCoveredBySnapshot(midLat, midLon)) continue;
-        const ck = `${la.toFixed(3)}|${lo.toFixed(3)}`;
+        const ck = `${r}|${c}`;
         if (state.fetchedCells.has(ck)) continue;
         state.fetchedCells.add(ck);
         toFetch.push([la, lo, la + step, lo + step, ck]);
@@ -908,7 +958,7 @@
     const ymin = Math.floor(Math.min(p1.y, p2.y));
     const ymax = Math.ceil(Math.max(p1.y, p2.y));
 
-    const csclWhere = `within_box(the_geom,${(qMaxLat + pad).toFixed(5)},${(qMinLon - pad).toFixed(5)},${(qMinLat - pad).toFixed(5)},${(qMaxLon + pad).toFixed(5)}) AND rw_type='1'`;
+    const csclWhere = `within_box(the_geom,${(qMaxLat + pad).toFixed(5)},${(qMinLon - pad).toFixed(5)},${(qMinLat - pad).toFixed(5)},${(qMaxLon + pad).toFixed(5)}) AND rw_type IN ('1','3')`;
     const csclUrl = `${CSCL_URL}?$select=${encodeURIComponent('physicalid,boroughcode,full_street_name,stname_label,trafdir,the_geom')}&$where=${encodeURIComponent(csclWhere)}&$limit=4000`;
 
     const dotWhere = `record_type='Current' AND sign_x_coord>=${xmin} AND sign_x_coord<=${xmax} AND sign_y_coord>=${ymin} AND sign_y_coord<=${ymax} AND sign_description IS NOT NULL`;

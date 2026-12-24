@@ -99,7 +99,7 @@ def main():
         pad = 0.0025
         where = (
             f"within_box(the_geom,{lat_max + pad:.5f},{lon_min - pad:.5f},"
-            f"{lat_min - pad:.5f},{lon_max + pad:.5f}) AND rw_type='1'"
+            f"{lat_min - pad:.5f},{lon_max + pad:.5f}) AND rw_type IN ('1','3')"
         )
         params = urllib.parse.urlencode({
             "$select": "physicalid,boroughcode,full_street_name,stname_label,trafdir,the_geom",

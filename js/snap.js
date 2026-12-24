@@ -77,6 +77,7 @@
     s = s.replace(/\bTWELFTH\s+AVE(NUE)?\b/g, '12 AVE');
     s = s.replace(/\bLAGUARDIA\b/g, 'LA GUARDIA');
     s = s.replace(/\bMACDOUGAL\b/g, 'MAC DOUGAL');
+    s = s.replace(/\bSEDGEWICK\b/g, 'SEDGWICK');
     s = s.replace(/\bST\.?\s+/g, 'SAINT ');
     s = s.replace(/\bFT\.?\s+/g, 'FORT ');
     s = s.replace(/\bMT\.?\s+/g, 'MOUNT ');
@@ -418,7 +419,32 @@
         }
       }
 
-      if (startEntries.length === 0) return null;
+      if (startEntries.length === 0) {
+        // Fallback when fromStreet is an unmapped highway ramp (e.g. Major Deegan Exit) or DEAD END:
+        // try placing relative to toStreet if it exists in the street graph.
+        if (tCanon && !(fCanon === tCanon)) {
+          const revStarts = [];
+          for (const r of candidates) {
+            if (this.nodeMatchesStreet(r.nStart, tCanon, tLoose)) {
+              revStarts.push({ road: r, atStart: true, node: r.nStart });
+            }
+            if (this.nodeMatchesStreet(r.nEnd, tCanon, tLoose)) {
+              revStarts.push({ road: r, atStart: false, node: r.nEnd });
+            }
+          }
+          if (revStarts.length > 0) {
+            const best = revStarts.sort((a, b) => b.road.total - a.road.total)[0];
+            const distM = Math.max(0, Number(distFt) || 0) * 0.3048;
+            if (distM <= best.road.total * 1.15) {
+              const clamped = Math.max(0, Math.min(best.road.total, best.road.total - distM));
+              const t = best.atStart ? clamped : best.road.total - clamped;
+              const pt = pointAtDist(best.road.coords, best.road.cum, t);
+              return { road: best.road, t, lon: pt[0], lat: pt[1], dist: 0, chain: [{ road: best.road, forward: best.atStart }] };
+            }
+          }
+        }
+        return null;
+      }
 
       // Helper: find neighboring segments on the same street connected at node `nk` (within 1 quantized cell)
       const candSet = new Set(candidates);

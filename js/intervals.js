@@ -206,17 +206,43 @@
         }
       } else if (leftEntries.length > 0) {
         // Only left sign points into [a, b]
-        // Guard: if left sign is ONLY a short localized non-ASP/non-meter sign extending > 30m into an empty corner, cap cleanly!
         const isWide = leftEntries.some((e) => e.isDoubleArrow || e.parsed.kind === 'asp' || e.parsed.kind === 'meter');
-        if (!isWide && rightBlocked && b - leftPost.t > 35) {
-          chosen = [];
+        if (!isWide) {
+          const isBus = leftEntries.some((e) => e.parsed.kind === 'bus');
+          const maxCap = isBus ? 26 : 24;
+          const capEnd = leftPost.t + maxCap;
+          if (a >= capEnd) {
+            chosen = [];
+          } else if (b > capEnd) {
+            // Trim interval end cleanly at maxCap past signpost
+            const rules = dedupeRules(leftEntries);
+            if (rules.some((r) => r.category !== 'info' || !r.ignored)) {
+              rawIntervals.push({ tStart: a, tEnd: capEnd, rules, sig: ruleSig(rules), sample: leftEntries[0] });
+            }
+            continue;
+          } else {
+            chosen = leftEntries;
+          }
         } else {
           chosen = leftEntries;
         }
       } else if (rightEntries.length > 0) {
         const isWide = rightEntries.some((e) => e.isDoubleArrow || e.parsed.kind === 'asp' || e.parsed.kind === 'meter');
-        if (!isWide && leftBlocked && rightPost.t - a > 35) {
-          chosen = [];
+        if (!isWide) {
+          const isBus = rightEntries.some((e) => e.parsed.kind === 'bus');
+          const maxCap = isBus ? 26 : 24;
+          const capStart = rightPost.t - maxCap;
+          if (b <= capStart) {
+            chosen = [];
+          } else if (a < capStart) {
+            const rules = dedupeRules(rightEntries);
+            if (rules.some((r) => r.category !== 'info' || !r.ignored)) {
+              rawIntervals.push({ tStart: capStart, tEnd: b, rules, sig: ruleSig(rules), sample: rightEntries[0] });
+            }
+            continue;
+          } else {
+            chosen = rightEntries;
+          }
         } else {
           chosen = rightEntries;
         }
