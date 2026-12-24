@@ -384,6 +384,7 @@
       grp.entries.push({
         t,
         dist: sign.dist,
+        arrow: sign.arrow || '',
         isDoubleArrow: sign.isDoubleArrow,
         onStreet: sign.onStreet,
         fromStreet: sign.fromStreet,
@@ -396,13 +397,10 @@
     // 1. Snap coordinate-bearing signs onto real CSCL centerlines (drops wild outliers > 55m from street!)
     for (let i = 0; i < state.coordSigns.length; i++) {
       const s = state.coordSigns[i];
-      if (!s._snap || s._roadCount !== roadIndex.roads.length) {
-        // Re-snap only when new CSCL roads were added for that area
-        if (!s._snap) {
-          const sn = roadIndex.snapPoint(s.lat, s.lon, s.borough, s.onStreet);
-          if (sn) {
-            s._snap = { roadId: sn.road.id, t: sn.t };
-          }
+      if (!s._snap) {
+        const sn = roadIndex.snapPoint(s.lat, s.lon, s.borough, s.onStreet);
+        if (sn) {
+          s._snap = { roadId: sn.road.id, t: sn.t };
         }
       }
       if (!s._snap) continue;
@@ -427,7 +425,7 @@
       pushSnapped(road, s._snap.t, s);
     }
 
-    // 3. Emit exact curved curb polylines sliced along each CSCL blockface
+    // 3. Emit exact arrow-bounded curved curb polylines sliced along each CSCL blockface
     const nextSegments = [];
     const nextById = new Map();
     const oldSelectedKey = state.selectedSegmentKey || null;
@@ -435,76 +433,11 @@
 
     for (const grp of snappedGroups.values()) {
       const { road, side, entries } = grp;
-      const L = road.total;
-      entries.sort((a, b) => a.t - b.t);
+      const intervals = ParkIntervals.solveBlockIntervals(road, entries);
 
-      // Cluster signs within 9m along the roadbed into a single signpost/pole
-      const poles = [];
-      for (const e of entries) {
-        const last = poles[poles.length - 1];
-        if (last && Math.abs(e.t - last.t) < 9.5) {
-          last.rules.push(e.parsed);
-          if (e.isDoubleArrow) last.isDoubleArrow = true;
-          const n = last.count + 1;
-          last.t = (last.t * last.count + e.t) / n;
-          last.count = n;
-        } else {
-          poles.push({
-            t: e.t,
-            count: 1,
-            isDoubleArrow: e.isDoubleArrow,
-            onStreet: e.onStreet || road.name,
-            fromStreet: e.fromStreet,
-            toStreet: e.toStreet,
-            borough: e.borough || road.boro,
-            rules: [e.parsed],
-          });
-        }
-      }
-
-      // Deduplicate identical rules within each pole
-      for (const p of poles) {
-        const seenR = new Set();
-        p.rules = p.rules.filter((r) => {
-          if (seenR.has(r.raw)) return false;
-          seenR.add(r.raw);
-          return true;
-        });
-      }
-
-      const EDGE_PAD = Math.min(2.8, L * 0.08);
-
-      for (let i = 0; i < poles.length; i++) {
-        const pole = poles[i];
-        const hasUsefulRule = pole.rules.some((r) => r.category !== 'info' || !r.ignored);
-        if (!hasUsefulRule) continue;
-
-        const isBlockWide = pole.isDoubleArrow || pole.rules.some((r) => r.kind === 'asp' || r.kind === 'meter');
-
-        let tStart = i === 0 ? EDGE_PAD : (poles[i - 1].t + pole.t) / 2;
-        let tEnd = i === poles.length - 1 ? L - EDGE_PAD : (pole.t + poles[i + 1].t) / 2;
-
-        // If a single localized corner/point sign sits far from the rest of the block, keep it reasonable instead of painting 200m
-        if (i === 0 && !isBlockWide && pole.t > 45 && poles.length > 1) {
-          tStart = Math.max(EDGE_PAD, pole.t - 18);
-        }
-        if (i === poles.length - 1 && !isBlockWide && L - pole.t > 45 && poles.length > 1) {
-          tEnd = Math.min(L - EDGE_PAD, pole.t + 18);
-        }
-
-        // Single pole on a block: extend whole blockface if ASP / meter / double-arrow (solves short disconnected stubs!)
-        if (poles.length === 1 && !isBlockWide && L > 75) {
-          tStart = Math.max(EDGE_PAD, pole.t - 22);
-          tEnd = Math.min(L - EDGE_PAD, pole.t + 22);
-        }
-
-        if (tEnd - tStart < 7) {
-          const mid = (tStart + tEnd) / 2;
-          tStart = Math.max(0.5, mid - 3.8);
-          tEnd = Math.min(L - 0.5, mid + 3.8);
-        }
-
-        const sliced = ParkSnap.slicePolyline(road.coords, road.cum, tStart, tEnd);
+      for (let i = 0; i < intervals.length; i++) {
+        const iv = intervals[i];
+        const sliced = ParkSnap.slicePolyline(road.coords, road.cum, iv.tStart, iv.tEnd);
         if (!sliced || sliced.length < 2) continue;
 
         const coords = ParkSnap.canonicalizePolylineForRightOffset(sliced, side);
@@ -517,14 +450,15 @@
           if (lo > maxLon) maxLon = lo;
         }
 
-        const segKey = `${road.id}|${side}|${Math.round(pole.t)}`;
+        const sample = iv.sample || {};
+        const segKey = `${road.id}|${side}|${Math.round(iv.tStart)}-${Math.round(iv.tEnd)}`;
         const seg = {
           id: segmentSeq++,
           key: segKey,
-          borough: pole.borough || road.boro,
-          onStreet: pole.onStreet || road.name,
-          fromStreet: pole.fromStreet,
-          toStreet: pole.toStreet,
+          borough: sample.borough || road.boro,
+          onStreet: sample.onStreet || road.name,
+          fromStreet: sample.fromStreet || '',
+          toStreet: sample.toStreet || '',
           side,
           lat: (minLat + maxLat) / 2,
           lon: (minLon + maxLon) / 2,
@@ -533,7 +467,7 @@
           minLon,
           maxLon,
           coords, // exact CSCL curve vertices oriented for right-side line-offset!
-          rules: pole.rules,
+          rules: iv.rules,
           status: 'free',
           reason: '',
         };
@@ -604,12 +538,12 @@
 
   const CASING_WIDTH_EXPR = [
     'interpolate', ['linear'], ['zoom'],
-    13.5, 3.0,
-    15.0, 4.6,
-    16.0, 5.8,
-    17.0, 7.2,
-    18.0, 8.8,
-    19.0, 10.6,
+    13.5, 2.6,
+    15.0, 4.0,
+    16.0, 5.2,
+    17.0, 6.4,
+    18.0, 7.8,
+    19.0, 9.6,
   ];
 
   function colorMatchExpr() {
@@ -675,9 +609,9 @@
         type: 'line',
         source: 'curbs',
         minzoom: MIN_CURB_ZOOM,
-        layout: { 'line-cap': 'round', 'line-join': 'round' },
+        layout: { 'line-cap': 'butt', 'line-join': 'round' },
         paint: {
-          'line-color': 'rgba(255, 255, 255, 0.92)',
+          'line-color': 'rgba(255, 255, 255, 0.9)',
           'line-width': CASING_WIDTH_EXPR,
           'line-offset': LINE_OFFSET_EXPR,
           'line-opacity': ['interpolate', ['linear'], ['zoom'], 13.5, 0.35, 15, 0.85],
@@ -693,12 +627,12 @@
         source: 'curbs',
         minzoom: MIN_CURB_ZOOM,
         filter: ['==', ['get', 'id'], -1],
-        layout: { 'line-cap': 'round', 'line-join': 'round' },
+        layout: { 'line-cap': 'butt', 'line-join': 'round' },
         paint: {
           'line-color': '#0f172a',
-          'line-width': ['interpolate', ['linear'], ['zoom'], 14, 7.5, 16, 10.5, 18, 14.5],
+          'line-width': ['interpolate', ['linear'], ['zoom'], 14, 7.0, 16, 9.8, 18, 13.5],
           'line-offset': LINE_OFFSET_EXPR,
-          'line-opacity': 0.9,
+          'line-opacity': 0.92,
         },
       },
       beforeId
@@ -711,7 +645,7 @@
         source: 'curbs',
         minzoom: MIN_CURB_ZOOM,
         layout: {
-          'line-cap': 'round',
+          'line-cap': 'butt',
           'line-join': 'round',
           'line-sort-key': ['match', ['get', 'status'], 'free', 3, 'meter', 2, 'banned', 1, 0],
         },
@@ -719,7 +653,7 @@
           'line-color': colorMatchExpr(),
           'line-width': LINE_WIDTH_EXPR,
           'line-offset': LINE_OFFSET_EXPR,
-          'line-opacity': ['interpolate', ['linear'], ['zoom'], 13.5, 0.5, 14.8, 0.94],
+          'line-opacity': ['interpolate', ['linear'], ['zoom'], 13.5, 0.55, 14.8, 0.96],
         },
       },
       beforeId
@@ -730,7 +664,7 @@
       type: 'line',
       source: 'curbs',
       minzoom: MIN_CURB_ZOOM,
-      layout: { 'line-cap': 'round', 'line-join': 'round' },
+      layout: { 'line-cap': 'butt', 'line-join': 'round' },
       paint: {
         'line-color': 'rgba(0,0,0,0)',
         'line-width': 15,
