@@ -1,17 +1,24 @@
 /**
  * ParkClear NYC — Simple Color-Coded New York City Parking Map
- * Uses official NYC DOT Parking Regulation Locations and Signs (nfid-uabd)
- * and the official 2026 & 2027 NYC DOT ASP Suspension Calendar.
+ * Vector Map Engine: MapLibre GL JS + OpenFreeMap (Apple/Google Maps style, zero API key)
+ * Data: Official NYC DOT Parking Regulation Locations and Signs (nfid-uabd)
+ *       & Official 2026–2027 NYC DOT ASP Suspension Calendar.
  */
 (function () {
   'use strict';
 
   const API_URL = 'https://data.cityofnewyork.us/resource/nfid-uabd.json';
   const GEOSEARCH_URL = 'https://geosearch.planninglabs.nyc/v2/autocomplete';
-  const DEFAULT_CENTER = [40.7274, -73.9968]; // SoHo / Greenwich Village / Bleecker St
-  const DEFAULT_ZOOM = 16;
-  const MIN_CURB_ZOOM = 14;
-  const LIVE_FETCH_ZOOM = 15;
+  const STYLE_URLS = {
+    bright: 'https://tiles.openfreemap.org/styles/bright',
+    minimal: 'https://tiles.openfreemap.org/styles/positron',
+  };
+
+  // [lon, lat] for MapLibre GL
+  const DEFAULT_CENTER = [-73.9968, 40.7274]; // SoHo / Greenwich Village / Bleecker St
+  const DEFAULT_ZOOM = 16.0;
+  const MIN_CURB_ZOOM = 13.5;
+  const LIVE_FETCH_ZOOM = 14.5;
 
   const COLOR_THEMES = {
     emerald: {
@@ -76,23 +83,23 @@
     },
   };
 
-  // Built-in quick jumps matching all preloaded 5-borough neighborhoods
   const QUICK_PLACES = [
-    { label: 'SoHo & Greenwich Village', sub: 'Manhattan', lat: 40.7274, lon: -73.9968, zoom: 16 },
-    { label: 'Midtown / Flatiron', sub: 'Manhattan', lat: 40.7485, lon: -73.9845, zoom: 16 },
-    { label: 'Upper West Side (W 79th)', sub: 'Manhattan', lat: 40.7825, lon: -73.9775, zoom: 16 },
-    { label: 'Upper East Side (E 82nd)', sub: 'Manhattan', lat: 40.7765, lon: -73.9565, zoom: 16 },
-    { label: 'Williamsburg', sub: 'Brooklyn', lat: 40.7145, lon: -73.9570, zoom: 16 },
-    { label: 'Park Slope', sub: 'Brooklyn', lat: 40.6735, lon: -73.9800, zoom: 16 },
-    { label: 'Downtown Brooklyn / DUMBO', sub: 'Brooklyn', lat: 40.6950, lon: -73.9885, zoom: 16 },
-    { label: 'Astoria', sub: 'Queens', lat: 40.7645, lon: -73.9235, zoom: 16 },
-    { label: 'Fordham', sub: 'Bronx', lat: 40.8615, lon: -73.8965, zoom: 16 },
-    { label: 'St. George', sub: 'Staten Island', lat: 40.6430, lon: -74.0770, zoom: 16 },
+    { label: 'SoHo & Greenwich Village', sub: 'Manhattan', lat: 40.7274, lon: -73.9968, zoom: 16.0 },
+    { label: 'Midtown / Flatiron', sub: 'Manhattan', lat: 40.7485, lon: -73.9845, zoom: 16.0 },
+    { label: 'Upper West Side (W 79th)', sub: 'Manhattan', lat: 40.7825, lon: -73.9775, zoom: 16.0 },
+    { label: 'Upper East Side (E 82nd)', sub: 'Manhattan', lat: 40.7765, lon: -73.9565, zoom: 16.0 },
+    { label: 'Williamsburg', sub: 'Brooklyn', lat: 40.7145, lon: -73.9570, zoom: 16.0 },
+    { label: 'Park Slope', sub: 'Brooklyn', lat: 40.6735, lon: -73.9800, zoom: 16.0 },
+    { label: 'Downtown Brooklyn / DUMBO', sub: 'Brooklyn', lat: 40.6950, lon: -73.9885, zoom: 16.0 },
+    { label: 'Astoria', sub: 'Queens', lat: 40.7645, lon: -73.9235, zoom: 16.0 },
+    { label: 'Fordham', sub: 'Bronx', lat: 40.8615, lon: -73.8965, zoom: 16.0 },
+    { label: 'St. George', sub: 'Staten Island', lat: 40.6430, lon: -74.0770, zoom: 16.0 },
   ];
 
   // App state
   const state = {
     theme: loadPref('parkclear_theme', 'emerald'),
+    mapStyle: loadPref('parkclear_map_style', 'bright'),
     useNow: true,
     customDate: ParkCalendar.getNowInNYC(),
     vehicle: 'passenger',
@@ -100,10 +107,13 @@
     visible: { free: true, meter: true, banned: true },
     freeOnly: false,
     selectedSegmentId: null,
+    selectedSegmentKey: null,
     hintDismissed: false,
     rawSignKeys: new Set(),
     streetDirs: new Map(),
+    blockPairDirs: new Map(),
     segments: [],
+    segmentById: new Map(),
     fetchedCells: new Set(),
     preloadedBounds: [
       [40.7175, -74.0095, 40.7375, -73.9845],
@@ -118,6 +128,7 @@
       [40.6375, -74.0845, 40.6485, -74.0705],
     ],
     fetchingCount: 0,
+    styleReady: false,
   };
 
   function loadPref(k, fallback) {
@@ -149,30 +160,16 @@
     return COLOR_THEMES[state.theme] || COLOR_THEMES.emerald;
   }
 
-  function applyTheme(name) {
-    if (!COLOR_THEMES[name]) name = 'emerald';
-    state.theme = name;
-    savePref('parkclear_theme', name);
-    const t = COLOR_THEMES[name];
-    const root = document.documentElement.style;
-    root.setProperty('--color-free', t.free);
-    root.setProperty('--color-free-soft', t.freeSoft);
-    root.setProperty('--color-free-dark', t.freeDark);
-    root.setProperty('--color-meter', t.meter);
-    root.setProperty('--color-meter-soft', t.meterSoft);
-    root.setProperty('--color-meter-dark', t.meterDark);
-    root.setProperty('--color-banned', t.banned);
-    root.setProperty('--color-banned-soft', t.bannedSoft);
-    root.setProperty('--color-banned-dark', t.bannedDark);
-
-    document.querySelectorAll('.swatch').forEach((el) => {
-      el.classList.toggle('active', el.dataset.color === name);
-    });
-    renderCurbs();
-    refreshSelectedDetail();
+  function normStreet(str) {
+    if (!str) return '';
+    return str
+      .toUpperCase()
+      .replace(/AVENUE OF THE AMERICAS/g, '6 AVENUE')
+      .replace(/LAGUARDIA/g, 'LA GUARDIA')
+      .replace(/MACDOUGAL/g, 'MAC DOUGAL')
+      .replace(/[^A-Z0-9]/g, '');
   }
 
-  // Title-case street names neatly ("EAST 85 STREET" -> "East 85 Street")
   function titleCase(str) {
     if (!str) return '';
     return str
@@ -205,8 +202,42 @@
       .replace(/"/g, '&quot;');
   }
 
+  /**
+   * Canonicalizes a 2-point LineString [[lon1,lat1], [lon2,lat2]] so that in MapLibre GL JS
+   * a POSITIVE `line-offset` ALWAYS shifts the line toward `side` ('N','S','E','W').
+   * In MapLibre, positive line-offset shifts to the RIGHT of the travel direction (p1 -> p2).
+   * Right-hand perpendicular of (dx, dy) in East-North coords is (dy, -dx).
+   */
+  function canonicalizeForRightOffset(lat1, lon1, lat2, lon2, side) {
+    const cosL = Math.cos(((lat1 + lat2) / 2) * (Math.PI / 180));
+    const dx = (lon2 - lon1) * 111320 * cosL;
+    const dy = (lat2 - lat1) * ParkGeo.M_PER_LAT;
+    const rx = dy;
+    const ry = -dx;
+
+    const target =
+      side === 'N' ? [0, 1] :
+      side === 'S' ? [0, -1] :
+      side === 'E' ? [1, 0] :
+      side === 'W' ? [-1, 0] : null;
+
+    if (target) {
+      const dot = rx * target[0] + ry * target[1];
+      if (dot < 0) {
+        return [
+          [lon2, lat2],
+          [lon1, lat1],
+        ];
+      }
+    }
+    return [
+      [lon1, lat1],
+      [lon2, lat2],
+    ];
+  }
+
   // =========================================================
-  // Data Ingestion & Curb Segment Builder
+  // Data Ingestion & Curb Segment Builder (Dual-Side Aware)
   // =========================================================
   const blockMap = new Map();
   let segmentSeq = 1;
@@ -214,7 +245,6 @@
   function addSignRecord(lat, lon, borough, onStreet, fromStreet, toStreet, side, dist, arrow, desc) {
     const parsed = ParkParser.parseSign(desc);
     if (parsed.ignored) return;
-    // Ignore pure standalone info plaques with no parking impact unless it's a modifier
     if (parsed.kind === 'info' && !parsed.clean) return;
 
     const key = `${lat.toFixed(5)}|${lon.toFixed(5)}|${side}|${dist}|${parsed.raw}`;
@@ -230,6 +260,8 @@
         onStreet,
         fromStreet,
         toStreet,
+        normOn: normStreet(onStreet),
+        pairKey: [normStreet(fromStreet), normStreet(toStreet)].sort().join('|'),
         side,
         signs: [],
       };
@@ -240,6 +272,7 @@
       lon,
       dist: dist || 0,
       arrow: arrow || '',
+      isDoubleArrow: /<[-]+>/.test(desc),
       parsed,
     });
   }
@@ -270,39 +303,49 @@
     rebuildSegments();
   }
 
-  function computeStreetDirections() {
+  function computeDirections() {
     state.streetDirs.clear();
-    const acc = new Map();
+    state.blockPairDirs.clear();
+    const streetAcc = new Map();
+
     for (const blk of blockMap.values()) {
       if (blk.signs.length < 2) continue;
       const sorted = [...blk.signs].sort((a, b) => a.dist - b.dist);
       const first = sorted[0];
       const last = sorted[sorted.length - 1];
       const d = ParkGeo.distMeters(first.lat, first.lon, last.lat, last.lon);
-      if (d < 5) continue;
+      if (d < 6) continue;
       let dLat = (last.lat - first.lat) / d;
       let dLon = (last.lon - first.lon) / d;
-      // Canonicalize sign so opposite directions average cleanly
       if (dLon < 0 || (Math.abs(dLon) < 1e-6 && dLat < 0)) {
         dLat = -dLat;
         dLon = -dLon;
       }
-      const k = `${blk.borough}|${blk.onStreet}`;
-      const cur = acc.get(k) || { dLat: 0, dLon: 0, n: 0 };
+
+      // Store normalized block-pair direction so opposite sides borrow exact angle & span!
+      const pairId = `${blk.borough}|${blk.normOn}|${blk.pairKey}`;
+      if (!state.blockPairDirs.has(pairId) || d > state.blockPairDirs.get(pairId).len) {
+        state.blockPairDirs.set(pairId, { dLat, dLon, len: d });
+      }
+
+      const sk = `${blk.borough}|${blk.normOn}`;
+      const cur = streetAcc.get(sk) || { dLat: 0, dLon: 0, n: 0 };
       cur.dLat += dLat;
       cur.dLon += dLon;
       cur.n += 1;
-      acc.set(k, cur);
+      streetAcc.set(sk, cur);
     }
-    for (const [k, v] of acc.entries()) {
+
+    for (const [k, v] of streetAcc.entries()) {
       const len = Math.hypot(v.dLat, v.dLon) || 1;
       state.streetDirs.set(k, [v.dLat / len, v.dLon / len]);
     }
   }
 
   function rebuildSegments() {
-    computeStreetDirections();
+    computeDirections();
     const nextSegments = [];
+    const nextById = new Map();
     const oldSelectedKey = state.selectedSegmentKey || null;
     state.selectedSegmentId = null;
 
@@ -310,42 +353,44 @@
       const sorted = [...blk.signs].sort((a, b) => a.dist - b.dist);
       if (sorted.length === 0) continue;
 
-      // Estimate block direction
+      // Determine true street direction: 1) this blockside, 2) opposite side of same block, 3) same street avg, 4) side guess
       let dirLat = 0;
       let dirLon = 0;
       if (sorted.length >= 2) {
         const first = sorted[0];
         const last = sorted[sorted.length - 1];
         const d = ParkGeo.distMeters(first.lat, first.lon, last.lat, last.lon);
-        if (d > 4) {
+        if (d > 5) {
           dirLat = last.lat - first.lat;
           dirLon = last.lon - first.lon;
         }
       }
+      const pairInfo = state.blockPairDirs.get(`${blk.borough}|${blk.normOn}|${blk.pairKey}`);
+      if (dirLat === 0 && dirLon === 0 && pairInfo) {
+        dirLat = pairInfo.dLat;
+        dirLon = pairInfo.dLon;
+      }
       if (dirLat === 0 && dirLon === 0) {
-        const avg = state.streetDirs.get(`${blk.borough}|${blk.onStreet}`);
+        const avg = state.streetDirs.get(`${blk.borough}|${blk.normOn}`);
         if (avg) {
           dirLat = avg[0];
           dirLon = avg[1];
+        } else if (blk.side === 'N' || blk.side === 'S') {
+          dirLat = 0;
+          dirLon = 1;
         } else {
-          // Guess orientation from side_of_street
-          if (blk.side === 'N' || blk.side === 'S') {
-            dirLat = 0;
-            dirLon = 1;
-          } else {
-            dirLat = 1;
-            dirLon = 0;
-          }
+          dirLat = 1;
+          dirLon = 0;
         }
       }
 
-      // Cluster signs within ~10m on the same blockside (same signpost / pole)
+      // Cluster signs within ~10m on the same blockside (same pole)
       const poles = [];
       for (const s of sorted) {
         const lastPole = poles[poles.length - 1];
         if (lastPole && ParkGeo.distMeters(lastPole.lat, lastPole.lon, s.lat, s.lon) < 10) {
           lastPole.rules.push(s.parsed);
-          // Average position slightly
+          if (s.isDoubleArrow) lastPole.isDoubleArrow = true;
           const n = lastPole.count + 1;
           lastPole.lat = (lastPole.lat * lastPole.count + s.lat) / n;
           lastPole.lon = (lastPole.lon * lastPole.count + s.lon) / n;
@@ -356,6 +401,7 @@
             lon: s.lon,
             dist: s.dist,
             count: 1,
+            isDoubleArrow: s.isDoubleArrow,
             rules: [s.parsed],
           });
         }
@@ -372,57 +418,46 @@
         });
       }
 
-      const OFFSET_M = 4.4;
-
-      // Build curb segments: merge adjacent poles on same blockside if they have identical rule signatures,
-      // otherwise draw distinct spans along the curb so corner "No Standing" stays distinct from mid-block ASP!
       for (let i = 0; i < poles.length; i++) {
         const pole = poles[i];
-        // Ignore pure info-only poles
         const hasUsefulRule = pole.rules.some((r) => r.category !== 'info' || !r.ignored);
         if (!hasUsefulRule) continue;
 
-        let coords;
-        if (poles.length === 1) {
-          // Single pole: draw a crisp ~22m curb bar centered on the sign along the street direction
-          const cosL = Math.cos((pole.lat * Math.PI) / 180);
-          const lenM = Math.hypot(dirLon * 111320 * cosL, dirLat * ParkGeo.M_PER_LAT) || 1;
-          const ux = (dirLon * 111320 * cosL) / lenM;
-          const uy = (dirLat * ParkGeo.M_PER_LAT) / lenM;
-          const half = 11; // meters
-          const aLat = pole.lat - (uy * half) / ParkGeo.M_PER_LAT;
-          const aLon = pole.lon - (ux * half) / (111320 * cosL);
-          const bLat = pole.lat + (uy * half) / ParkGeo.M_PER_LAT;
-          const bLon = pole.lon + (ux * half) / (111320 * cosL);
-          coords = [
-            ParkGeo.sideOffsetLatLng(aLat, aLon, blk.side, dirLat, dirLon, OFFSET_M),
-            ParkGeo.sideOffsetLatLng(bLat, bLon, blk.side, dirLat, dirLon, OFFSET_M),
-          ];
-        } else {
-          // Compute span start/end halfway to neighboring poles (capped cleanly)
-          const cosL = Math.cos((pole.lat * Math.PI) / 180);
-          let pStartLat = pole.lat;
-          let pStartLon = pole.lon;
-          let pEndLat = pole.lat;
-          let pEndLon = pole.lon;
+        const cosL = Math.cos((pole.lat * Math.PI) / 180);
+        const dirLenM = Math.hypot(dirLon * 111320 * cosL, dirLat * ParkGeo.M_PER_LAT) || 1;
+        const ux = (dirLon * 111320 * cosL) / dirLenM;
+        const uy = (dirLat * ParkGeo.M_PER_LAT) / dirLenM;
 
+        let pStartLat = pole.lat;
+        let pStartLon = pole.lon;
+        let pEndLat = pole.lat;
+        let pEndLon = pole.lon;
+
+        if (poles.length === 1) {
+          // Smarter block-presence span for single-pole blocks (especially <-> ASP/meter signs!)
+          const isBlockWide = pole.isDoubleArrow || pole.rules.some((r) => r.kind === 'asp' || r.kind === 'meter');
+          const half = isBlockWide ? Math.min(26, pairInfo ? Math.max(16, pairInfo.len * 0.35) : 24) : 11;
+          pStartLat = pole.lat - (uy * half) / ParkGeo.M_PER_LAT;
+          pStartLon = pole.lon - (ux * half) / (111320 * cosL);
+          pEndLat = pole.lat + (uy * half) / ParkGeo.M_PER_LAT;
+          pEndLon = pole.lon + (ux * half) / (111320 * cosL);
+        } else {
           if (i > 0) {
             const prev = poles[i - 1];
             const dPrev = ParkGeo.distMeters(prev.lat, prev.lon, pole.lat, pole.lon);
-            if (dPrev <= 160) {
+            if (dPrev <= 220) {
               pStartLat = (prev.lat + pole.lat) / 2;
               pStartLon = (prev.lon + pole.lon) / 2;
             } else {
-              const frac = 14 / dPrev;
+              const frac = 20 / dPrev;
               pStartLat = pole.lat - (pole.lat - prev.lat) * frac;
               pStartLon = pole.lon - (pole.lon - prev.lon) * frac;
             }
           } else {
-            // Extend slightly outward (~10m) at start of block
             const next = poles[i + 1];
             const dNext = ParkGeo.distMeters(pole.lat, pole.lon, next.lat, next.lon);
             if (dNext > 3) {
-              const ext = Math.min(10, dNext * 0.35) / dNext;
+              const ext = Math.min(12, dNext * 0.35) / dNext;
               pStartLat = pole.lat - (next.lat - pole.lat) * ext;
               pStartLon = pole.lon - (next.lon - pole.lon) * ext;
             }
@@ -431,11 +466,11 @@
           if (i < poles.length - 1) {
             const next = poles[i + 1];
             const dNext = ParkGeo.distMeters(pole.lat, pole.lon, next.lat, next.lon);
-            if (dNext <= 160) {
+            if (dNext <= 220) {
               pEndLat = (pole.lat + next.lat) / 2;
               pEndLon = (pole.lon + next.lon) / 2;
             } else {
-              const frac = 14 / dNext;
+              const frac = 20 / dNext;
               pEndLat = pole.lat + (next.lat - pole.lat) * frac;
               pEndLon = pole.lon + (next.lon - pole.lon) * frac;
             }
@@ -443,30 +478,35 @@
             const prev = poles[i - 1];
             const dPrev = ParkGeo.distMeters(prev.lat, prev.lon, pole.lat, pole.lon);
             if (dPrev > 3) {
-              const ext = Math.min(10, dPrev * 0.35) / dPrev;
+              const ext = Math.min(12, dPrev * 0.35) / dPrev;
               pEndLat = pole.lat + (pole.lat - prev.lat) * ext;
               pEndLon = pole.lon + (pole.lon - prev.lon) * ext;
             }
           }
 
-          // Ensure a minimum visible segment length (~10m)
+          // Minimum visible length
           const segLen = ParkGeo.distMeters(pStartLat, pStartLon, pEndLat, pEndLon);
-          if (segLen < 10) {
-            const lenM = Math.hypot(dirLon * 111320 * cosL, dirLat * ParkGeo.M_PER_LAT) || 1;
-            const ux = (dirLon * 111320 * cosL) / lenM;
-            const uy = (dirLat * ParkGeo.M_PER_LAT) / lenM;
-            pStartLat = pole.lat - (uy * 5.5) / ParkGeo.M_PER_LAT;
-            pStartLon = pole.lon - (ux * 5.5) / (111320 * cosL);
-            pEndLat = pole.lat + (uy * 5.5) / ParkGeo.M_PER_LAT;
-            pEndLon = pole.lon + (ux * 5.5) / (111320 * cosL);
+          if (segLen < 12) {
+            pStartLat = pole.lat - (uy * 6.5) / ParkGeo.M_PER_LAT;
+            pStartLon = pole.lon - (ux * 6.5) / (111320 * cosL);
+            pEndLat = pole.lat + (uy * 6.5) / ParkGeo.M_PER_LAT;
+            pEndLon = pole.lon + (ux * 6.5) / (111320 * cosL);
           }
-
-          coords = [
-            ParkGeo.sideOffsetLatLng(pStartLat, pStartLon, blk.side, dirLat, dirLon, OFFSET_M),
-            ParkGeo.sideOffsetLatLng(pEndLat, pEndLon, blk.side, dirLat, dirLon, OFFSET_M),
-          ];
         }
 
+        // Pull both ends slightly inward (2.2m) from intersection midpoints for cleaner corners
+        const fullLen = ParkGeo.distMeters(pStartLat, pStartLon, pEndLat, pEndLon);
+        if (fullLen > 14) {
+          const trim = 1.6 / fullLen;
+          const dLa = pEndLat - pStartLat;
+          const dLo = pEndLon - pStartLon;
+          pStartLat += dLa * trim;
+          pStartLon += dLo * trim;
+          pEndLat -= dLa * trim;
+          pEndLon -= dLo * trim;
+        }
+
+        const coords = canonicalizeForRightOffset(pStartLat, pStartLon, pEndLat, pEndLon, blk.side);
         const segKey = `${blk.key}|${pole.dist}|${pole.lat.toFixed(4)}|${pole.lon.toFixed(4)}`;
         const seg = {
           id: segmentSeq++,
@@ -476,16 +516,19 @@
           fromStreet: blk.fromStreet,
           toStreet: blk.toStreet,
           side: blk.side,
-          lat: (coords[0][0] + coords[1][0]) / 2,
-          lon: (coords[0][1] + coords[1][1]) / 2,
-          minLat: Math.min(coords[0][0], coords[1][0]),
-          maxLat: Math.max(coords[0][0], coords[1][0]),
-          minLon: Math.min(coords[0][1], coords[1][1]),
-          maxLon: Math.max(coords[0][1], coords[1][1]),
-          coords,
+          lat: (pStartLat + pEndLat) / 2,
+          lon: (pStartLon + pEndLon) / 2,
+          minLat: Math.min(pStartLat, pEndLat),
+          maxLat: Math.max(pStartLat, pEndLat),
+          minLon: Math.min(pStartLon, pEndLon),
+          maxLon: Math.max(pStartLon, pEndLon),
+          coords, // [[lon, lat], [lon, lat]] oriented for positive right-side line-offset!
           rules: pole.rules,
+          status: 'free',
+          reason: '',
         };
         nextSegments.push(seg);
+        nextById.set(seg.id, seg);
         if (oldSelectedKey && segKey === oldSelectedKey) {
           state.selectedSegmentId = seg.id;
         }
@@ -493,151 +536,363 @@
     }
 
     state.segments = nextSegments;
+    state.segmentById = nextById;
   }
 
   // =========================================================
-  // Map Initialization
+  // MapLibre GL JS Vector Map Setup (Apple / Google Maps look)
   // =========================================================
-  const map = L.map('map', {
+  const map = new maplibregl.Map({
+    container: 'map',
+    style: STYLE_URLS[state.mapStyle] || STYLE_URLS.bright,
     center: DEFAULT_CENTER,
     zoom: DEFAULT_ZOOM,
-    zoomControl: false,
-    preferCanvas: true,
     minZoom: 11,
-    maxZoom: 19,
+    maxZoom: 19.5,
+    attributionControl: false,
+    pitchWithRotate: false,
+    dragRotate: false,
+    touchPitch: false,
   });
 
-  // Crisp free OpenStreetMap basemap with calm daylight CSS filter (zero API key required)
-  const osmTiles = L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
-    attribution: '&copy; OpenStreetMap contributors &bull; Data: NYC DOT',
-    maxZoom: 19,
-    className: 'parkclear-basemap',
-  }).addTo(map);
+  map.addControl(
+    new maplibregl.AttributionControl({
+      compact: true,
+      customAttribution: 'Parking Data: NYC DOT',
+    }),
+    'bottom-right'
+  );
 
-  // Automatic fallback to Esri World Light Gray if OSM fails to load
-  let fallbackActive = false;
-  osmTiles.on('tileerror', () => {
-    if (fallbackActive) return;
-    fallbackActive = true;
-    L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}', {
-      attribution: 'Tiles &copy; Esri &bull; Data: NYC DOT',
-      maxZoom: 19,
-      className: 'parkclear-basemap',
-    }).addTo(map);
+  // User search pin marker
+  let pinMarker = null;
+  // Crisp desktop hover popup
+  const hoverPopup = new maplibregl.Popup({
+    closeButton: false,
+    closeOnClick: false,
+    className: 'curb-popup',
+    offset: 12,
   });
 
-  const canvasRenderer = L.canvas({ padding: 0.35, tolerance: 7 });
-  const highlightLayer = L.layerGroup().addTo(map);
-  const curbLayer = L.layerGroup().addTo(map);
-  const userPinLayer = L.layerGroup().addTo(map);
+  // Pixel-space dual-side offset keeps BOTH sides of every street cleanly separated at ALL zooms!
+  const LINE_OFFSET_EXPR = [
+    'interpolate', ['linear'], ['zoom'],
+    13.5, 2.0,
+    14.5, 3.0,
+    15.5, 4.4,
+    16.0, 5.6,
+    17.0, 8.0,
+    18.0, 11.2,
+    19.0, 14.5,
+  ];
 
-  let renderedCount = 0;
+  const LINE_WIDTH_EXPR = [
+    'interpolate', ['linear'], ['zoom'],
+    13.5, 1.8,
+    15.0, 2.8,
+    16.0, 3.8,
+    17.0, 5.0,
+    18.0, 6.4,
+    19.0, 8.0,
+  ];
+
+  const CASING_WIDTH_EXPR = [
+    'interpolate', ['linear'], ['zoom'],
+    13.5, 3.0,
+    15.0, 4.6,
+    16.0, 5.8,
+    17.0, 7.2,
+    18.0, 8.8,
+    19.0, 10.6,
+  ];
+
+  function colorMatchExpr() {
+    const t = getTheme();
+    return [
+      'match', ['get', 'status'],
+      'free', t.free,
+      'meter', t.meter,
+      'banned', t.banned,
+      '#94a3b8',
+    ];
+  }
+
+  function polishBaseStyle() {
+    const layers = map.getStyle().layers || [];
+    const isBright = state.mapStyle === 'bright';
+
+    // Hide cluttered commercial POI icons (churches, shops, etc.) for calm Apple/Google Maps clarity
+    for (const layer of layers) {
+      const id = layer.id;
+      if (id === 'poi_r20' || id === 'poi_r7' || id === 'poi_r1' || id === 'road_oneway' || id === 'road_oneway_opposite') {
+        try {
+          map.setLayoutProperty(id, 'visibility', 'none');
+        } catch {}
+      }
+      if (isBright) {
+        // Gentle Apple Maps daylight tuning
+        if (id === 'background') {
+          try { map.setPaintProperty(id, 'background-color', '#f4f3ef'); } catch {}
+        }
+        if (id === 'park' || id === 'landcover-grass-park' || id === 'landuse_park') {
+          try { map.setPaintProperty(id, 'fill-color', '#d6ead0'); } catch {}
+        }
+        if (id === 'water') {
+          try { map.setPaintProperty(id, 'fill-color', '#b5dcf5'); } catch {}
+        }
+        if (id === 'building' || id === 'building-top') {
+          try { map.setPaintProperty(id, 'fill-color', '#eae8e1'); } catch {}
+        }
+      }
+    }
+  }
+
+  function findLabelInsertAnchor() {
+    const layers = map.getStyle().layers || [];
+    // Insert curbs right BELOW road names & place labels so street names always float crisply ON TOP!
+    for (const preferred of ['highway-name-minor', 'highway-name-major', 'road_label', 'transportation_name_minor']) {
+      if (layers.some((l) => l.id === preferred)) return preferred;
+    }
+    const firstSymbol = layers.find((l) => l.type === 'symbol');
+    return firstSymbol ? firstSymbol.id : undefined;
+  }
+
+  function installCurbLayers() {
+    polishBaseStyle();
+    const beforeId = findLabelInsertAnchor();
+
+    if (!map.getSource('curbs')) {
+      map.addSource('curbs', {
+        type: 'geojson',
+        data: { type: 'FeatureCollection', features: [] },
+      });
+    }
+
+    // Subtle white halo behind curbs so colors stay crisp against gray roads & parks
+    map.addLayer(
+      {
+        id: 'curbs-casing',
+        type: 'line',
+        source: 'curbs',
+        minzoom: MIN_CURB_ZOOM,
+        layout: {
+          'line-cap': 'round',
+          'line-join': 'round',
+        },
+        paint: {
+          'line-color': 'rgba(255, 255, 255, 0.92)',
+          'line-width': CASING_WIDTH_EXPR,
+          'line-offset': LINE_OFFSET_EXPR,
+          'line-opacity': ['interpolate', ['linear'], ['zoom'], 13.5, 0.35, 15, 0.85],
+        },
+      },
+      beforeId
+    );
+
+    // Selected curb strong dark outer highlight ring
+    map.addLayer(
+      {
+        id: 'curbs-selected',
+        type: 'line',
+        source: 'curbs',
+        minzoom: MIN_CURB_ZOOM,
+        filter: ['==', ['get', 'id'], -1],
+        layout: {
+          'line-cap': 'round',
+          'line-join': 'round',
+        },
+        paint: {
+          'line-color': '#0f172a',
+          'line-width': [
+            'interpolate', ['linear'], ['zoom'],
+            14, 7.5,
+            16, 10.5,
+            18, 14.5,
+          ],
+          'line-offset': LINE_OFFSET_EXPR,
+          'line-opacity': 0.9,
+        },
+      },
+      beforeId
+    );
+
+    // Main color-coded curb lines (drawn below street name labels!)
+    map.addLayer(
+      {
+        id: 'curbs-main',
+        type: 'line',
+        source: 'curbs',
+        minzoom: MIN_CURB_ZOOM,
+        layout: {
+          'line-cap': 'round',
+          'line-join': 'round',
+          'line-sort-key': [
+            'match', ['get', 'status'],
+            'free', 3,
+            'meter', 2,
+            'banned', 1,
+            0,
+          ],
+        },
+        paint: {
+          'line-color': colorMatchExpr(),
+          'line-width': LINE_WIDTH_EXPR,
+          'line-offset': LINE_OFFSET_EXPR,
+          'line-opacity': ['interpolate', ['linear'], ['zoom'], 13.5, 0.5, 14.8, 0.94],
+        },
+      },
+      beforeId
+    );
+
+    // Invisible wide hit-target layer for effortless phone tapping
+    map.addLayer(
+      {
+        id: 'curbs-hit',
+        type: 'line',
+        source: 'curbs',
+        minzoom: MIN_CURB_ZOOM,
+        layout: {
+          'line-cap': 'round',
+          'line-join': 'round',
+        },
+        paint: {
+          'line-color': 'rgba(0,0,0,0)',
+          'line-width': 15,
+          'line-offset': LINE_OFFSET_EXPR,
+        },
+      }
+    );
+
+    wireMapLayerEvents();
+    state.styleReady = true;
+    renderCurbs();
+  }
+
+  let layerEventsWired = false;
+  function wireMapLayerEvents() {
+    if (layerEventsWired) return;
+    layerEventsWired = true;
+
+    map.on('mouseenter', 'curbs-hit', () => {
+      map.getCanvas().style.cursor = 'pointer';
+    });
+
+    map.on('mousemove', 'curbs-hit', (e) => {
+      const feat = e.features && e.features[0];
+      if (!feat) return;
+      const seg = state.segmentById.get(Number(feat.properties.id));
+      if (!seg) return;
+      const color = statusColor(seg.status);
+      const label = seg.status === 'free' ? 'Park Free' : seg.status === 'meter' ? 'Metered' : 'No Parking';
+      hoverPopup
+        .setLngLat(e.lngLat)
+        .setHTML(
+          `<div class="tt-row"><span class="tt-dot" style="background:${color}"></span><strong>${label}</strong> &middot; ${escapeHtml(titleCase(seg.onStreet))}</div><div class="tt-sub">${escapeHtml(sideLabel(seg.side) ? sideLabel(seg.side) + ' &bull; ' : '')}${escapeHtml(seg.reason)}</div>`
+        )
+        .addTo(map);
+    });
+
+    map.on('mouseleave', 'curbs-hit', () => {
+      map.getCanvas().style.cursor = '';
+      hoverPopup.remove();
+    });
+
+    map.on('click', 'curbs-hit', (e) => {
+      const feat = e.features && e.features[0];
+      if (!feat) return;
+      const seg = state.segmentById.get(Number(feat.properties.id));
+      if (!seg) return;
+      hoverPopup.remove();
+      selectSegment(seg);
+    });
+
+    map.on('click', (e) => {
+      const hits = map.queryRenderedFeatures(e.point, { layers: map.getLayer('curbs-hit') ? ['curbs-hit'] : [] });
+      if (hits.length > 0) return;
+      closePopovers();
+      if (state.selectedSegmentId) closeDetailSheet();
+    });
+  }
+
+  map.on('load', installCurbLayers);
 
   function renderCurbs() {
     const zoom = map.getZoom();
     const zoomToast = document.getElementById('zoom-toast');
 
-    curbLayer.clearLayers();
-    highlightLayer.clearLayers();
-
     if (zoom < MIN_CURB_ZOOM) {
       zoomToast.classList.remove('hidden');
       updateCounts(0, 0, 0);
+      if (state.styleReady && map.getSource('curbs')) {
+        map.getSource('curbs').setData({ type: 'FeatureCollection', features: [] });
+      }
       return;
     }
     zoomToast.classList.add('hidden');
 
-    const bounds = map.getBounds().pad(0.18);
-    const minLat = bounds.getSouth();
-    const maxLat = bounds.getNorth();
-    const minLon = bounds.getWest();
-    const maxLon = bounds.getEast();
+    const b = map.getBounds();
+    const padLat = (b.getNorth() - b.getSouth()) * 0.25;
+    const padLon = (b.getEast() - b.getWest()) * 0.25;
+    const minLat = b.getSouth() - padLat;
+    const maxLat = b.getNorth() + padLat;
+    const minLon = b.getWest() - padLon;
+    const maxLon = b.getEast() + padLon;
+
+    const vMinLat = b.getSouth();
+    const vMaxLat = b.getNorth();
+    const vMinLon = b.getWest();
+    const vMaxLon = b.getEast();
 
     const activeDate = getActiveDate();
     const opts = getEvalOpts();
 
-    const weight = zoom >= 18 ? 8.5 : zoom >= 17 ? 7 : zoom >= 16 ? 5.5 : zoom >= 15 ? 4.2 : 3.2;
-    const casingWeight = weight + 3.2;
-
     let countFree = 0;
     let countMeter = 0;
     let countBanned = 0;
-    renderedCount = 0;
-
-    // Draw banned first, then meter, then free on top so available spots are visually crisp
-    const buckets = { info: [], banned: [], meter: [], free: [] };
+    const features = [];
 
     for (let i = 0; i < state.segments.length; i++) {
       const seg = state.segments[i];
       if (seg.maxLat < minLat || seg.minLat > maxLat || seg.maxLon < minLon || seg.minLon > maxLon) {
         continue;
       }
+
       const ev = ParkParser.evaluateRules(seg.rules, activeDate, opts);
+      seg.status = ev.status;
+      seg.reason = ev.reason;
       seg._lastEval = ev;
 
-      if (ev.status === 'free') countFree++;
-      else if (ev.status === 'meter') countMeter++;
-      else if (ev.status === 'banned') countBanned++;
-      else continue;
+      if (ev.status === 'info') continue;
+
+      const inStrictView = seg.maxLat >= vMinLat && seg.minLat <= vMaxLat && seg.maxLon >= vMinLon && seg.minLon <= vMaxLon;
+      if (inStrictView) {
+        if (ev.status === 'free') countFree++;
+        else if (ev.status === 'meter') countMeter++;
+        else if (ev.status === 'banned') countBanned++;
+      }
 
       if (state.freeOnly && ev.status !== 'free') continue;
       if (!state.visible[ev.status]) continue;
 
-      buckets[ev.status].push(seg);
+      features.push({
+        type: 'Feature',
+        properties: {
+          id: seg.id,
+          status: ev.status,
+        },
+        geometry: {
+          type: 'LineString',
+          coordinates: seg.coords,
+        },
+      });
     }
 
-    const order = ['banned', 'meter', 'free'];
-    for (const status of order) {
-      const list = buckets[status];
-      const color = statusColor(status);
-      for (let i = 0; i < list.length; i++) {
-        const seg = list[i];
-        const isSelected = seg.id === state.selectedSegmentId;
-
-        if (isSelected) {
-          L.polyline(seg.coords, {
-            renderer: canvasRenderer,
-            color: '#0f172a',
-            weight: casingWeight + 4,
-            opacity: 0.9,
-            lineCap: 'round',
-            interactive: false,
-          }).addTo(highlightLayer);
-          L.polyline(seg.coords, {
-            renderer: canvasRenderer,
-            color: '#ffffff',
-            weight: casingWeight + 1,
-            opacity: 1,
-            lineCap: 'round',
-            interactive: false,
-          }).addTo(highlightLayer);
-        }
-
-        const line = L.polyline(seg.coords, {
-          renderer: canvasRenderer,
-          color,
-          weight: isSelected ? weight + 1.5 : weight,
-          opacity: isSelected ? 1 : 0.9,
-          lineCap: 'round',
-        });
-
-        // Desktop hover tooltip
-        line.on('mouseover', () => {
-          const ev = seg._lastEval;
-          const label = ev.status === 'free' ? 'Park Free' : ev.status === 'meter' ? 'Metered' : 'No Parking';
-          line.bindTooltip(
-            `<div class="tt-row"><span class="tt-dot" style="background:${color}"></span><strong>${label}</strong> &middot; ${escapeHtml(titleCase(seg.onStreet))}</div><div class="tt-sub">${escapeHtml(ev.reason)}</div>`,
-            { className: 'curb-tooltip', direction: 'top', offset: [0, -6], sticky: true }
-          ).openTooltip();
-        });
-
-        line.on('click', (e) => {
-          L.DomEvent.stopPropagation(e);
-          selectSegment(seg);
-        });
-
-        line.addTo(curbLayer);
-        renderedCount++;
+    if (state.styleReady && map.getSource('curbs')) {
+      map.getSource('curbs').setData({
+        type: 'FeatureCollection',
+        features,
+      });
+      if (map.getLayer('curbs-selected')) {
+        map.setFilter('curbs-selected', ['==', ['get', 'id'], state.selectedSegmentId || -1]);
       }
     }
 
@@ -648,6 +903,57 @@
     document.getElementById('count-free').textContent = free.toLocaleString();
     document.getElementById('count-meter').textContent = meter.toLocaleString();
     document.getElementById('count-banned').textContent = banned.toLocaleString();
+  }
+
+  function applyTheme(name) {
+    if (!COLOR_THEMES[name]) name = 'emerald';
+    state.theme = name;
+    savePref('parkclear_theme', name);
+    const t = COLOR_THEMES[name];
+    const root = document.documentElement.style;
+    root.setProperty('--color-free', t.free);
+    root.setProperty('--color-free-soft', t.freeSoft);
+    root.setProperty('--color-free-dark', t.freeDark);
+    root.setProperty('--color-meter', t.meter);
+    root.setProperty('--color-meter-soft', t.meterSoft);
+    root.setProperty('--color-meter-dark', t.meterDark);
+    root.setProperty('--color-banned', t.banned);
+    root.setProperty('--color-banned-soft', t.bannedSoft);
+    root.setProperty('--color-banned-dark', t.bannedDark);
+
+    document.querySelectorAll('.swatch').forEach((el) => {
+      el.classList.toggle('active', el.dataset.color === name);
+    });
+
+    const themeMeta = document.querySelector('meta[name="theme-color"]');
+    if (themeMeta) themeMeta.setAttribute('content', t.free);
+
+    if (state.styleReady && map.getLayer('curbs-main')) {
+      map.setPaintProperty('curbs-main', 'line-color', colorMatchExpr());
+    }
+    refreshSelectedDetail();
+  }
+
+  function toggleMapStyle() {
+    state.mapStyle = state.mapStyle === 'bright' ? 'minimal' : 'bright';
+    savePref('parkclear_map_style', state.mapStyle);
+    const btn = document.getElementById('btn-map-style');
+    btn.classList.toggle('is-minimal', state.mapStyle === 'minimal');
+    btn.title = state.mapStyle === 'minimal' ? 'Switch to Color Map' : 'Switch to Minimal Map';
+
+    state.styleReady = false;
+    map.setStyle(STYLE_URLS[state.mapStyle]);
+    map.once('styledata', () => {
+      // Wait for full style readiness before re-attaching curb layers
+      const check = () => {
+        if (map.isStyleLoaded()) {
+          installCurbLayers();
+        } else {
+          setTimeout(check, 60);
+        }
+      };
+      check();
+    });
   }
 
   // =========================================================
@@ -669,10 +975,7 @@
 
   async function maybeFetchLiveViewport() {
     if (map.getZoom() < LIVE_FETCH_ZOOM) return;
-    const c = map.getCenter();
     const b = map.getBounds();
-
-    // Check 2x2 grid tiles (~0.008 deg each) inside current view
     const step = 0.008;
     const lat0 = Math.floor(b.getSouth() / step) * step;
     const lat1 = Math.floor(b.getNorth() / step) * step;
@@ -694,7 +997,6 @@
 
     if (toFetch.length === 0) return;
 
-    // Combine into a single clean bbox query for speed
     const qMinLat = Math.min(...toFetch.map((x) => x[0]));
     const qMinLon = Math.min(...toFetch.map((x) => x[1]));
     const qMaxLat = Math.max(...toFetch.map((x) => x[2]));
@@ -709,7 +1011,7 @@
 
     const where = `record_type='Current' AND sign_x_coord>=${xmin} AND sign_x_coord<=${xmax} AND sign_y_coord>=${ymin} AND sign_y_coord<=${ymax} AND sign_description IS NOT NULL`;
     const select = 'borough,on_street,from_street,to_street,side_of_street,distance_from_intersection,arrow_direction,sign_x_coord,sign_y_coord,sign_description';
-    const url = `${API_URL}?$select=${encodeURIComponent(select)}&$where=${encodeURIComponent(where)}&$limit=4000`;
+    const url = `${API_URL}?$select=${encodeURIComponent(select)}&$where=${encodeURIComponent(where)}&$limit=8000`;
 
     state.fetchingCount++;
     setDataStatus('Loading NYC DOT…', true);
@@ -743,7 +1045,6 @@
       }
       setDataStatus('NYC DOT Live', false);
     } catch {
-      // Allow retry if offline/transient error
       for (const t of toFetch) state.fetchedCells.delete(t[4]);
       setDataStatus('Snapshot Mode', false);
     } finally {
@@ -765,13 +1066,15 @@
       document.getElementById('onboarding-hint').classList.add('dismissed');
     }
     closePopovers();
-    renderCurbs();
+    if (state.styleReady && map.getLayer('curbs-selected')) {
+      map.setFilter('curbs-selected', ['==', ['get', 'id'], seg.id]);
+    }
     renderDetailSheet(seg);
   }
 
   function refreshSelectedDetail() {
     if (!state.selectedSegmentId) return;
-    const seg = state.segments.find((s) => s.id === state.selectedSegmentId);
+    const seg = state.segmentById.get(state.selectedSegmentId);
     if (seg) renderDetailSheet(seg);
   }
 
@@ -795,7 +1098,6 @@
     const next = ParkParser.computeNextChange(seg.rules, activeDate, ev.status, opts);
     const week = ParkParser.getWeekSummary(seg.rules, opts, activeDate);
 
-    // Verdict banner
     const verdict = document.getElementById('detail-verdict');
     verdict.className = `detail-verdict verdict-${ev.status}`;
 
@@ -813,7 +1115,6 @@
     document.getElementById('verdict-main').textContent = mainText;
     document.getElementById('verdict-sub').textContent = ev.reason;
 
-    // Location
     document.getElementById('detail-street').textContent = titleCase(seg.onStreet) || 'NYC Street';
     const parts = [];
     if (seg.fromStreet && seg.toStreet) {
@@ -826,7 +1127,6 @@
     if (seg.borough) parts.push(seg.borough);
     document.getElementById('detail-cross').textContent = parts.join(' • ');
 
-    // Safe until / Opens at
     const safeLabel = document.getElementById('safe-box-label');
     const safeValue = document.getElementById('safe-box-value');
     if (ev.status === 'free') {
@@ -840,20 +1140,18 @@
       safeValue.textContent = next ? next.label : 'Check sign';
     }
 
-    // Week at a glance
     const weekEl = document.getElementById('week-dots');
     const todayIdx = activeDate.getDay();
     weekEl.innerHTML = week
       .map(
         (d) =>
-          `<div class="day-pill ${d.dayIndex === todayIdx ? 'is-today' : ''}" title="${escapeHtml(d.short)}: ${escapeHtml(d.label)}">
+          `<div class="day-pill ${d.dayIndex === todayIdx ? 'is-today' : ''}" title="${escapeHtml(d.short)} (${escapeHtml(d.dateLabel)}): ${escapeHtml(d.label)}">
             <span>${d.letter}</span>
             <span class="day-dot ${d.level}"></span>
           </div>`
       )
       .join('');
 
-    // Mini authentic street sign cards
     const cardsEl = document.getElementById('sign-cards');
     const cardsHtml = ev.states
       .filter((s) => s.rule.category !== 'info')
@@ -878,7 +1176,6 @@
       .join('');
     cardsEl.innerHTML = cardsHtml || '<div class="sign-schedule">See official sign text below.</div>';
 
-    // Raw DOT sign text
     const rawEl = document.getElementById('raw-sign-list');
     rawEl.innerHTML = seg.rules.map((r) => `<li>${escapeHtml(r.raw)}</li>`).join('');
 
@@ -889,7 +1186,9 @@
     state.selectedSegmentId = null;
     state.selectedSegmentKey = null;
     document.getElementById('detail-sheet').classList.add('hidden');
-    renderCurbs();
+    if (state.styleReady && map.getLayer('curbs-selected')) {
+      map.setFilter('curbs-selected', ['==', ['get', 'id'], -1]);
+    }
   }
 
   // =========================================================
@@ -899,7 +1198,6 @@
     const dt = getActiveDate();
     const asp = ParkCalendar.getAspStatus(dt, state.emergencySuspended);
 
-    // Top time pill label
     const timePill = document.getElementById('time-pill');
     const timeLabel = document.getElementById('time-pill-label');
     if (state.useNow) {
@@ -912,7 +1210,6 @@
       timePill.classList.add('custom-time');
     }
 
-    // ASP status pill
     const aspPill = document.getElementById('asp-pill');
     const aspLabel = document.getElementById('asp-pill-label');
     if (asp.suspended) {
@@ -924,7 +1221,6 @@
     }
     aspPill.title = asp.detail;
 
-    // Popover inputs
     document.getElementById('date-input').value = ParkCalendar.dateKey(dt);
     const totalMin = dt.getHours() * 60 + dt.getMinutes();
     const step = Math.min(95, Math.round(totalMin / 15));
@@ -934,8 +1230,7 @@
       minute: '2-digit',
     });
 
-    const subtitle = document.getElementById('time-popover-subtitle');
-    subtitle.textContent = asp.detail;
+    document.getElementById('time-popover-subtitle').textContent = asp.detail;
 
     const hBanner = document.getElementById('holiday-banner');
     const hText = document.getElementById('holiday-banner-text');
@@ -952,7 +1247,6 @@
       hBanner.classList.add('hidden');
     }
 
-    // Vehicle toggle
     document.getElementById('veh-passenger').classList.toggle('active', state.vehicle === 'passenger');
     document.getElementById('veh-commercial').classList.toggle('active', state.vehicle === 'commercial');
     document.getElementById('emergency-asp-toggle').checked = state.emergencySuspended;
@@ -1007,18 +1301,16 @@
     document.getElementById('search-dropdown').classList.add('hidden');
     document.getElementById('search-input').value = label || '';
     document.getElementById('search-clear').classList.toggle('hidden', !label);
-    map.setView([lat, lon], zoom || 16, { animate: true });
-    userPinLayer.clearLayers();
+    map.flyTo({ center: [lon, lat], zoom: zoom || 16.2, speed: 1.4 });
+    if (pinMarker) {
+      pinMarker.remove();
+      pinMarker = null;
+    }
     if (label && zoom >= 16) {
-      L.circleMarker([lat, lon], {
-        radius: 7,
-        color: '#fff',
-        weight: 2.5,
-        fillColor: '#0f172a',
-        fillOpacity: 1,
-      })
-        .bindTooltip(escapeHtml(label), { direction: 'top', offset: [0, -8] })
-        .addTo(userPinLayer);
+      const el = document.createElement('div');
+      el.style.cssText =
+        'width:14px;height:14px;border-radius:50%;background:#0f172a;border:3px solid #fff;box-shadow:0 2px 10px rgba(15,23,42,0.35);';
+      pinMarker = new maplibregl.Marker({ element: el }).setLngLat([lon, lat]).addTo(map);
     }
   }
 
@@ -1030,7 +1322,6 @@
       return;
     }
 
-    // Always match built-in quick neighborhoods first
     const localHits = QUICK_PLACES.filter(
       (p) => p.label.toLowerCase().includes(q.toLowerCase()) || p.sub.toLowerCase().includes(q.toLowerCase())
     );
@@ -1087,7 +1378,7 @@
         btn.addEventListener('click', () => {
           const f = features[Number(btn.dataset.geo)];
           const [lon, lat] = f.geometry.coordinates;
-          jumpTo(lat, lon, 17, f.properties.name || f.properties.label);
+          jumpTo(lat, lon, 16.8, f.properties.name || f.properties.label);
         });
       });
     } catch {
@@ -1115,17 +1406,15 @@
   }
 
   // =========================================================
-  // Wire All Events
+  // Wire All UI Events
   // =========================================================
   function wireUI() {
-    // Brand reset
     document.getElementById('brand-btn').addEventListener('click', () => {
       closeDetailSheet();
       closePopovers();
-      map.setView(DEFAULT_CENTER, DEFAULT_ZOOM, { animate: true });
+      map.flyTo({ center: DEFAULT_CENTER, zoom: DEFAULT_ZOOM, speed: 1.4 });
     });
 
-    // Search
     const searchInput = document.getElementById('search-input');
     const searchClear = document.getElementById('search-clear');
     searchInput.addEventListener('focus', () => {
@@ -1143,12 +1432,14 @@
     searchClear.addEventListener('click', () => {
       searchInput.value = '';
       searchClear.classList.add('hidden');
-      userPinLayer.clearLayers();
+      if (pinMarker) {
+        pinMarker.remove();
+        pinMarker = null;
+      }
       showQuickPlaces();
       searchInput.focus();
     });
 
-    // Time popover toggle
     function toggleTimePopover() {
       const pop = document.getElementById('time-popover');
       const willOpen = pop.classList.contains('hidden');
@@ -1162,7 +1453,6 @@
     document.getElementById('asp-pill').addEventListener('click', toggleTimePopover);
     document.getElementById('time-popover-close').addEventListener('click', closePopovers);
 
-    // Quick time presets
     document.querySelectorAll('.quick-times .chip').forEach((btn) => {
       btn.addEventListener('click', () => {
         const now = ParkCalendar.getNowInNYC();
@@ -1170,8 +1460,7 @@
         if (preset === 'now') {
           applyCustomDate(now, 'now');
         } else if (preset === 'plus2h') {
-          const d = new Date(now.getTime() + 2 * 3600000);
-          applyCustomDate(d, 'plus2h');
+          applyCustomDate(new Date(now.getTime() + 2 * 3600000), 'plus2h');
         } else if (preset === 'tonight') {
           const d = new Date(now);
           d.setHours(20, 0, 0, 0);
@@ -1191,13 +1480,11 @@
       });
     });
 
-    // Date input & time slider
     document.getElementById('date-input').addEventListener('change', (e) => {
       if (!e.target.value) return;
       const [y, m, d] = e.target.value.split('-').map(Number);
       const cur = getActiveDate();
-      const next = new Date(y, m - 1, d, cur.getHours(), cur.getMinutes(), 0, 0);
-      applyCustomDate(next, 'custom');
+      applyCustomDate(new Date(y, m - 1, d, cur.getHours(), cur.getMinutes(), 0, 0), 'custom');
     });
 
     document.getElementById('time-slider').addEventListener('input', (e) => {
@@ -1205,11 +1492,9 @@
       const hr = Math.floor((step * 15) / 60);
       const min = (step * 15) % 60;
       const cur = getActiveDate();
-      const next = new Date(cur.getFullYear(), cur.getMonth(), cur.getDate(), hr, min, 0, 0);
-      applyCustomDate(next, 'custom');
+      applyCustomDate(new Date(cur.getFullYear(), cur.getMonth(), cur.getDate(), hr, min, 0, 0), 'custom');
     });
 
-    // Vehicle type
     document.querySelectorAll('.seg-btn').forEach((btn) => {
       btn.addEventListener('click', () => {
         state.vehicle = btn.dataset.vehicle;
@@ -1219,7 +1504,6 @@
       });
     });
 
-    // Emergency ASP suspension toggle
     document.getElementById('emergency-asp-toggle').addEventListener('change', (e) => {
       state.emergencySuspended = e.target.checked;
       syncTimeUI();
@@ -1227,7 +1511,6 @@
       refreshSelectedDetail();
     });
 
-    // Legend toggles
     document.querySelectorAll('.legend-item').forEach((btn) => {
       btn.addEventListener('click', () => {
         const layer = btn.dataset.layer;
@@ -1247,7 +1530,6 @@
       });
     });
 
-    // Free Only quick toggle
     document.getElementById('free-only-btn').addEventListener('click', (e) => {
       state.freeOnly = !state.freeOnly;
       e.currentTarget.classList.toggle('active', state.freeOnly);
@@ -1264,7 +1546,6 @@
       renderCurbs();
     });
 
-    // Color picker popover
     document.getElementById('color-trigger').addEventListener('click', (e) => {
       e.stopPropagation();
       const pop = document.getElementById('color-popover');
@@ -1284,10 +1565,12 @@
       });
     });
 
-    // Detail close
     document.getElementById('detail-close').addEventListener('click', closeDetailSheet);
 
-    // Map zoom / locate controls
+    // Map controls
+    const styleBtn = document.getElementById('btn-map-style');
+    styleBtn.classList.toggle('is-minimal', state.mapStyle === 'minimal');
+    styleBtn.addEventListener('click', toggleMapStyle);
     document.getElementById('btn-zoom-in').addEventListener('click', () => map.zoomIn());
     document.getElementById('btn-zoom-out').addEventListener('click', () => map.zoomOut());
     document.getElementById('btn-locate').addEventListener('click', () => {
@@ -1295,23 +1578,16 @@
       navigator.geolocation.getCurrentPosition(
         (pos) => {
           const { latitude, longitude } = pos.coords;
-          // Only fly if inside/near NYC, else jump to SoHo gently
           if (latitude >= 40.4 && latitude <= 41.0 && longitude >= -74.4 && longitude <= -73.6) {
-            jumpTo(latitude, longitude, 17, 'Your location');
+            jumpTo(latitude, longitude, 16.8, 'Your location');
           } else {
-            map.setView(DEFAULT_CENTER, DEFAULT_ZOOM, { animate: true });
+            map.flyTo({ center: DEFAULT_CENTER, zoom: DEFAULT_ZOOM, speed: 1.4 });
           }
         },
         () => {
-          map.setView(DEFAULT_CENTER, DEFAULT_ZOOM, { animate: true });
+          map.flyTo({ center: DEFAULT_CENTER, zoom: DEFAULT_ZOOM, speed: 1.4 });
         }
       );
-    });
-
-    // Close popovers & detail on empty map click
-    map.on('click', () => {
-      closePopovers();
-      if (state.selectedSegmentId) closeDetailSheet();
     });
 
     let moveTimer = null;
@@ -1321,7 +1597,6 @@
       moveTimer = setTimeout(maybeFetchLiveViewport, 280);
     });
 
-    // Keyboard escape
     document.addEventListener('keydown', (e) => {
       if (e.key === 'Escape') {
         closePopovers();
@@ -1329,7 +1604,6 @@
       }
     });
 
-    // Clicking outside search/popovers closes them
     document.addEventListener('click', (e) => {
       const top = document.querySelector('.top-bar');
       const cp = document.getElementById('color-popover');
@@ -1351,9 +1625,7 @@
   applyTheme(state.theme);
   syncTimeUI();
   wireUI();
-  renderCurbs();
 
-  // Keep "Now" clock fresh every minute
   setInterval(() => {
     if (state.useNow) {
       syncTimeUI();

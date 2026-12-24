@@ -19,13 +19,13 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap" rel="stylesheet" />
 
-  <!-- Leaflet -->
-  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="" />
+  <!-- MapLibre GL JS (crisp vector maps, Apple/Google Maps aesthetic) -->
+  <link href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css" rel="stylesheet" />
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
   <main id="app" class="app-shell">
-    <!-- Full-viewport Map -->
+    <!-- Full-viewport Vector Map -->
     <div id="map" class="map-canvas" aria-label="New York City parking rules map"></div>
 
     <!-- Top Floating Bar -->
@@ -163,7 +163,7 @@
       </div>
 
       <div id="legend-bar" class="legend-bar" role="region" aria-label="Parking map legend and filters">
-        <button id="legend-free" class="legend-item active" data-layer="free" type="button" title="Click to toggle or change color">
+        <button id="legend-free" class="legend-item active" data-layer="free" type="button" title="Click to toggle">
           <span class="legend-swatch swatch-free" aria-hidden="true"></span>
           <span class="legend-label">Park Free</span>
           <span id="count-free" class="legend-count">0</span>
@@ -207,6 +207,13 @@
         <span id="data-status-label">NYC DOT Data</span>
       </div>
       <div class="zoom-group">
+        <button id="btn-map-style" class="map-btn style-toggle-btn" type="button" title="Switch map look (Color / Minimal)" aria-label="Switch map style">
+          <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <path d="M10 3L17 6.8L10 10.6L3 6.8L10 3Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" />
+            <path d="M3 10.5L10 14.3L17 10.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+            <path d="M3 13.7L10 17.5L17 13.7" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+        </button>
         <button id="btn-locate" class="map-btn" type="button" title="Center on my location" aria-label="Center on my location">
           <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
             <circle cx="10" cy="10" r="3" stroke="currentColor" stroke-width="1.7" />
@@ -268,7 +275,7 @@
   </main>
 
   <!-- Scripts -->
-  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
+  <script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
   <script src="js/geo.js"></script>
   <script src="js/asp-calendar.js"></script>
   <script src="js/parser.js"></script>
